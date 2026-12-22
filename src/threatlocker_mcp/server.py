@@ -153,7 +153,7 @@ class GatewayCredentialsMiddleware:
             request_id_var.reset(rid_token)
 
 
-def create_mcp_server(settings: Settings | None = None) -> FastMCP:
+def create_mcp_server(settings: Settings | None = None, check_grant=None) -> FastMCP:
     """Build the FastMCP server and register every tool."""
     mcp = EnvelopeFastMCP(
         name="threatlocker-mcp",
@@ -170,5 +170,9 @@ def create_mcp_server(settings: Settings | None = None) -> FastMCP:
 
     for module in (navigation, computers, approvals, audit, organizations, ringfence):
         module.register(mcp, client_factory)
+
+    from .tools import generated
+
+    generated.register(mcp, client_factory, check_grant=check_grant)
 
     return mcp

@@ -194,7 +194,7 @@ class ThreatLockerClient:
         return found
 
     async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        return (await self.request("GET", path, params=params)).data
+        return (await self._send("GET", path, params=params)).data
 
     async def post(
         self,
@@ -203,9 +203,30 @@ class ThreatLockerClient:
         headers: dict[str, str] | None = None,
         idempotent: bool = True,
     ) -> Page:
-        return await self.request("POST", path, body=body, headers=headers, idempotent=idempotent)
+        return await self._send("POST", path, body=body, headers=headers, idempotent=idempotent)
 
     async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: Any = None,
+        headers: dict[str, str] | None = None,
+        **_unused: Any,
+    ) -> Any:
+        """Generic call for spec-generated tools; paths come from the spec ("/portalapi/...").
+
+        Only GET is retried on transient failures; every other method is sent once.
+        """
+        if not path.startswith("/portalapi/"):
+            raise ValueError("path must start with /portalapi/")
+        page = await self._send(
+            method, path[len("/portalapi/"):], params=params, body=json_body, headers=headers, idempotent=method == "GET"
+        )
+        return page.data
+
+    async def _send(
         self,
         method: str,
         path: str,
