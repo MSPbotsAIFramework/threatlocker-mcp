@@ -149,3 +149,26 @@ def test_page_size_capped_at_200(tools, name):
     schema = tools[name].inputSchema["properties"]["pageSize"]
     maxima = [schema.get("maximum")] + [option.get("maximum") for option in schema.get("anyOf", [])]
     assert 200 in maxima and not any(m and m > 200 for m in maxima)
+
+
+def test_state_changing_get_is_not_retried():
+    import httpx
+
+    from threatlocker_mcp.api_client import ThreatLockerClient, ThreatLockerCredentials, ThreatLockerError
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(503, json={"message": "x"})
+
+    async def run():
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        client = ThreatLockerClient(ThreatLockerCredentials("k", None, "g"), http)
+        try:
+            await client.request("GET", "/portalapi/RingfencePolicy/ConvertLegacyRingfencePolicy/abc")
+        except ThreatLockerError:
+            pass
+
+    asyncio.run(run())
+    assert len(calls) == 1

@@ -108,6 +108,10 @@ def classify_status(status_code: int) -> tuple[str, bool]:
     return "upstream_error", True
 
 
+# GET endpoints that change state: sent once, never retried.
+_STATE_CHANGING_GET_PREFIXES = ("RingfencePolicy/ConvertLegacyRingfencePolicy/",)
+
+
 class ThreatLockerError(Exception):
     def __init__(self, status_code: int, message: str):
         self.status_code = status_code
@@ -221,8 +225,10 @@ class ThreatLockerClient:
         """
         if not path.startswith("/portalapi/"):
             raise ValueError("path must start with /portalapi/")
+        rel = path[len("/portalapi/"):]
         page = await self._send(
-            method, path[len("/portalapi/"):], params=params, body=json_body, headers=headers, idempotent=method == "GET"
+            method, rel, params=params, body=json_body, headers=headers,
+            idempotent=method == "GET" and not rel.startswith(_STATE_CHANGING_GET_PREFIXES),
         )
         return page.data
 
