@@ -6,6 +6,12 @@ use this server directly keep exactly the tools they had. The MSPbots Context En
 list them and offers one only where an administrator has granted it by name.
 
 HEADER is not a credential: the vendor credentials of the request still decide what can be done.
+
+Limits:
+- Install on the server that answers requests: tools of a server mounted into another are not gated by the inner one.
+- In-process `mcp.list_tools()` / `mcp.call_tool()` skip the gate; nothing that answers a request may use them.
+- A hand-written tool that is gated must also leave the lists the server gives in its own text, such as navigation.
+- The handlers belong to the low-level `mcp` server, so keep the dependency locked and rerun test_explicit.py on upgrade.
 """
 from mcp import types
 from mcp.server.lowlevel.server import request_ctx
