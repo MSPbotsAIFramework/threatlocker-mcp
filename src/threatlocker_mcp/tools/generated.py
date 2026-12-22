@@ -54,6 +54,20 @@ def slim(o: Any, depth: int = 0) -> Any:
     return o
 
 
+def _deep(prefix: str, v: Any, out: dict) -> None:
+    """deepObject style: {"page": {"number": 2}} -> page[number]=2 (nested dicts recurse, lists repeat as key[]=...)."""
+    if isinstance(v, dict):
+        for k, x in v.items():
+            if x is not None:
+                _deep(f"{prefix}[{k}]", x, out)
+    elif isinstance(v, bool):
+        out[prefix] = "true" if v else "false"
+    elif isinstance(v, (list, tuple)):
+        out[prefix + "[]"] = [str(x) for x in v]
+    else:
+        out[prefix] = v
+
+
 def render(data: Any) -> str:
     text = json.dumps(slim(data), ensure_ascii=False, separators=(",", ":"))
     if len(text) > MAX_CHARS:
@@ -67,7 +81,7 @@ def _ann(op):
         return ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
     return ToolAnnotations(
         readOnlyHint=False,
-        destructiveHint=m in ("DELETE", "PUT", "PATCH"),
+        destructiveHint=m in ("DELETE", "PUT", "PATCH") or cls == "high_risk",
         idempotentHint=m in ("PUT", "DELETE"),
         openWorldHint=True,
     )
@@ -86,7 +100,7 @@ def _ptype(p):
     return _PY.get(t, str)
 
 
-def _build_fn(op, client_factory, check_grant):
+def _build_fn(op, client_factory, check_grant, guard=None):
     gated = True  # every generated tool is off by default (lead supplement 2026-12-22 11:45), reads included
     confirm_needed = op["cls"] in ("write", "high_risk")
     sig = []
@@ -125,10 +139,14 @@ def _build_fn(op, client_factory, check_grant):
         client = client_factory()
         if client is None:
             return error_envelope("not_configured", "No credentials configured for this vendor.")
+        if guard is not None:  # vendor guardrails (allow-lists, protected targets) run BEFORE any vendor call
+            denial = await guard(op, dict(kw), client)
+            if denial is not None:
+                return denial
         path, query, hdrs = op["path"], {}, {}
         for p in op["params"]:
             v = kw.get(p["py"])
-            if v is None:
+            if v is None or p.get("local"):  # local params steer the client/guard and are never sent on the wire
                 continue
             if p["loc"] == "path":
                 s = str(v)
@@ -142,6 +160,9 @@ def _build_fn(op, client_factory, check_grant):
                     v = "true" if v else "false"
                 elif isinstance(v, list) and p.get("csv"):
                     v = ",".join(str(x) for x in v)
+                if isinstance(v, dict):
+                    _deep(p["wire"], v, query)
+                    continue
                 query[p["wire"]] = v
         body = kw.get("body")
         kwargs: dict[str, Any] = {"params": query or None}
@@ -149,6 +170,9 @@ def _build_fn(op, client_factory, check_grant):
             kwargs["headers"] = hdrs
         if EXTRA_PARAM and kw.get(EXTRA_PARAM["name"]) is not None and EXTRA_PARAM["name"] not in {p["py"] for p in op["params"]}:
             kwargs[EXTRA_PARAM["kwarg"]] = kw[EXTRA_PARAM["name"]]
+        if guard is not None and op.get("g"):
+            kwargs["op"] = op
+            kwargs["args"] = dict(kw)
         if b and body is not None:
             if b["kind"] == "json":
                 kwargs["json_body"] = body
@@ -168,6 +192,8 @@ def _build_fn(op, client_factory, check_grant):
                 raise
             code = {400: "invalid_argument", 401: "unauthorized", 403: "unauthorized", 404: "not_found",
                     409: "conflict", 422: "invalid_argument", 429: "rate_limited"}.get(st, "upstream_error")
+            if getattr(exc, "_code", None) and callable(getattr(exc, "to_envelope", None)):
+                return exc.to_envelope()  # vendor error with an explicit, actionable code (e.g. delegation not configured)
             msg = str(exc)
             if op["method"] != "GET":
                 msg = "Could not confirm the change. Verify before retrying."
@@ -182,19 +208,21 @@ def _build_fn(op, client_factory, check_grant):
     return fn
 
 
-def register(mcp, client_factory, *, check_grant=None, existing=()):
+def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None):
     for op in OPS:
         if op["name"] in existing:
             continue
         if check_grant is None:
             continue  # all generated tools (reads too) are only registered behind the grant gate
+        if op.get("g") and guard is None:
+            continue  # guarded ops are never exposed without their guardrail hook (fail closed)
         gated = True
         meta = {"category": "generated", "tags": ["generated", op["cls"]], "requiresExplicitGrant": gated}
         note = {"read": " [needs explicit grant]", "restricted_read": " [restricted read: needs explicit grant]",
                 "write": " [write: needs explicit grant + confirm=true]",
                 "high_risk": " [high risk: needs explicit grant + confirm=true]"}[op["cls"]]
         mcp.add_tool(
-            _build_fn(op, client_factory, check_grant),
+            _build_fn(op, client_factory, check_grant, guard),
             name=op["name"],
             description=(op["summary"] or op["name"]) + f" ({op['method']} {op['path']})" + note,
             annotations=_ann(op),

@@ -158,9 +158,14 @@ async def test_tool(name):
         if p["loc"] == "header":
             assert req.headers[p["wire"]] == str(_val(p)), p["wire"]
             continue
-        if p["loc"] != "query":
+        if p["loc"] != "query" or p.get("local"):
+            assert not (p.get("local") and p["wire"] in req.url.params), p["wire"]
             continue
         v = _val(p)
+        if isinstance(v, dict):  # deepObject: {"k": "v"} -> wire[k]=v, never a Python repr
+            assert req.url.params.get_list(f'{p["wire"]}[k]') == ["v"], (p["wire"], str(req.url))
+            assert p["wire"] not in req.url.params, p["wire"]
+            continue
         got = req.url.params.get_list(p["wire"])
         if isinstance(v, list):
             want = [",".join(str(x) for x in v)] if p.get("csv") else [str(x) for x in v]
