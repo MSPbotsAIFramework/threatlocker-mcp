@@ -22,6 +22,10 @@ from . import generated_ops as _gops
 # passed to client.request(<kwarg>=value) when set.
 EXTRA_PARAM = getattr(_gops, "EXTRA_PARAM", None)
 
+# Classes that are registered at all. The header that opens gated tools can be set by any caller (explicit.py), so it is
+# no protection for tools that change data or return secrets: those stay out until something stronger decides (T-725).
+SERVED = ("read",)
+
 MAX_CHARS = 24000
 MAX_ITEMS = 50
 MAX_STR = 600
@@ -236,9 +240,11 @@ def _add_tool(mcp, fn, **kw):
         mcp.add_tool(Tool.from_function(fn, **kw))
 
 
-def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None):
+def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, served=SERVED):
     for op in OPS:
         if op["name"] in existing:
+            continue
+        if op["cls"] not in served:
             continue
         if check_grant is None:
             continue  # all generated tools (reads too) are only registered behind the grant gate
@@ -257,4 +263,4 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None):
             meta=meta,
         )
     if check_grant is not None:
-        explicit.install(mcp, [op["name"] for op in OPS if op["name"] not in existing])
+        explicit.install(mcp, [op["name"] for op in OPS if op["name"] not in existing and op["cls"] in served])

@@ -19,6 +19,8 @@ from threatlocker_mcp.tools import generated as G
 from threatlocker_mcp.tools.generated_ops import OPS
 from threatlocker_mcp.api_client import ThreatLockerClient, ThreatLockerCredentials
 
+
+
 class _Calls(list):
     @property
     def last(self):
@@ -125,7 +127,8 @@ def _args(op):
 
 _GRANT = {"fn": lambda n: True}
 _APP = FastMCP("t")
-G.register(_APP, FACTORY, check_grant=lambda n: _GRANT["fn"](n))
+# every class, also those the server does not register yet (G.SERVED)
+G.register(_APP, FACTORY, check_grant=lambda n: _GRANT["fn"](n), served=("read", "restricted_read", "write", "high_risk"))
 
 
 def _app(grant=lambda n: True):
