@@ -11,7 +11,7 @@ Limits:
 - Install on the server that answers requests: tools of a server mounted into another are not gated by the inner one.
 - In-process `mcp.list_tools()` / `mcp.call_tool()` skip the gate; nothing that answers a request may use them.
 - A hand-written tool that is gated must also leave the lists the server gives in its own text, such as navigation.
-- The handlers belong to the low-level `mcp` server, so keep the dependency locked and rerun test_explicit.py on upgrade.
+- The handlers belong to the low-level `mcp` server, so keep it locked and rerun test_explicit.py on upgrade.
 """
 from mcp import types
 from mcp.server.lowlevel.server import request_ctx
