@@ -48,10 +48,9 @@ DOMAINS: dict[str, tuple[str, list[str]]] = {
         ["threatlocker_audit_search", "threatlocker_audit_get", "threatlocker_audit_file_history"],
     ),
     "organizations": (
-        "Child organizations, install key, move targets.",
+        "Child organizations, move targets.",
         [
             "threatlocker_organizations_list_children",
-            "threatlocker_organizations_get_auth_key",
             "threatlocker_organizations_for_move_computers",
         ],
     ),

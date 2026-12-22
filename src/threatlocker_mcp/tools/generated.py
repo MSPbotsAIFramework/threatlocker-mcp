@@ -1,9 +1,9 @@
 """Registrar for spec-generated tools (see generated_ops.py).
 
-Every generated tool (reads included) is NOT registered at all unless the server
-passes a check_grant callable (the grant gate). All classes carry
-_meta.requiresExplicitGrant=true and refuse to run unless check_grant(tool_name) is True;
-write and high_risk tools additionally need confirm=true. Responses are trimmed.
+Every generated tool (reads included) is shipped switched off: it carries
+_meta.requiresExplicitGrant=true and is listed and run only for requests that ask for it
+(explicit.py). Without a check_grant callable none is registered at all.
+Write and high_risk tools additionally need confirm=true. Responses are trimmed.
 """
 import inspect
 import json
@@ -14,6 +14,7 @@ import httpx
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from . import explicit
 from .generated_ops import OPS
 from . import generated_ops as _gops
 
@@ -245,9 +246,8 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None):
             continue  # guarded ops are never exposed without their guardrail hook (fail closed)
         gated = True
         meta = {"category": "generated", "tags": ["generated", op["cls"]], "requiresExplicitGrant": gated}
-        note = {"read": " [needs explicit grant]", "restricted_read": " [restricted read: needs explicit grant]",
-                "write": " [write: needs explicit grant + confirm=true]",
-                "high_risk": " [high risk: needs explicit grant + confirm=true]"}[op["cls"]]
+        note = {"read": "", "restricted_read": " [sensitive data]", "write": " [write: needs confirm=true]",
+                "high_risk": " [high risk: needs confirm=true]"}[op["cls"]]
         _add_tool(
             mcp,
             _build_fn(op, client_factory, check_grant, guard),
@@ -256,3 +256,5 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None):
             annotations=_ann(op),
             meta=meta,
         )
+    if check_grant is not None:
+        explicit.install(mcp, [op["name"] for op in OPS if op["name"] not in existing])

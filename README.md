@@ -145,7 +145,7 @@ Computer, group, organization and approval request ids are GUIDs.
 | `threatlocker_audit_get` | One audit entry in full; without sourceTableId, tables 1 then 2 are tried (search rows come from table 1) | eActionLogId (from a search row), sourceTableId (1-4), actionLogId (deprecated alias) |
 | `threatlocker_audit_file_history` | Audit history of one file on one computer | **fullPath**, hostname or computerId, sourceTableId, pageNumber, pageSize |
 | `threatlocker_organizations_list_children` | Child (customer) organizations | searchText, pageNumber, pageSize |
-| `threatlocker_organizations_get_auth_key` | The organization's agent install key (a secret) | - |
+| `threatlocker_organizations_get_auth_key` | The organization's agent install key (a secret). Switched off by default, see below | - |
 | `threatlocker_organizations_for_move_computers` | Organizations computers may be moved to | - |
 
 Errors come back as a JSON envelope instead of an exception:
@@ -216,6 +216,10 @@ uv run pytest
   application may touch) — only to read one policy, check eligibility, and opt the organization
   in. `threatlocker_ringfence_opt_in` is the only "manage" action available for a first version;
   if ThreatLocker later publishes a write endpoint for rule content, that is a new ticket.
+- **Tools switched off by default.** The tools generated from the API specification
+  (`tools/generated.py`) and `threatlocker_organizations_get_auth_key` are listed and run only for
+  requests that carry `x-mspbots-explicit-tools: 1`, which the MSPbots Context Engine sends; an
+  administrator turns each one on per role there. See `tools/explicit.py`.
 - **Install key.** `threatlocker_organizations_get_auth_key` returns a secret that lets anyone
   enroll computers; its description tells the agent to call it only on explicit request and
   not to repeat it elsewhere.

@@ -68,9 +68,9 @@ INSTRUCTIONS = (
     "- Structure: threatlocker_computer_groups_list, "
     "threatlocker_organizations_list_children.\n"
     "- Lists page with pageNumber + pageSize and return has_more.\n"
-    "threatlocker_organizations_get_auth_key returns the organization's agent "
-    "install key, a secret: call it only when the user explicitly asks and "
-    "never paste it anywhere else."
+    "threatlocker_organizations_get_auth_key, where an administrator turned it on, "
+    "returns the organization's agent install key, a secret: call it only when the "
+    "user explicitly asks and never paste it anywhere else."
 )
 
 
@@ -171,8 +171,10 @@ def create_mcp_server(settings: Settings | None = None, check_grant=None) -> Fas
     for module in (navigation, computers, approvals, audit, organizations, ringfence):
         module.register(mcp, client_factory)
 
-    from .tools import generated
+    from .tools import explicit, generated
 
+    # Returns a secret in clear text: off until an administrator turns it on, like the generated tools.
+    explicit.install(mcp, ["threatlocker_organizations_get_auth_key"])
     generated.register(mcp, client_factory, check_grant=check_grant)
 
     return mcp
