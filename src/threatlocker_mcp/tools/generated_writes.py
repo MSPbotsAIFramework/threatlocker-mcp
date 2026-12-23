@@ -287,7 +287,7 @@ def extra_ops(template):
     headers = [p for p in template["params"] if p["loc"] == "header"]
     q = lambda *ps: [_param(*x) for x in ps] + [dict(h) for h in headers]  # noqa: E731
     json_body = {"kind": "json", "req": False, "ct": "application/json",
-                 "desc": "JSON object with fields: platform*, apiKey, brand, groupName*, fileType*, isUpdate (* = needed)"}
+                 "desc": "JSON object with fields: platform (X86, X64 or empty), apiKey, brand, groupName*, fileType*, isUpdate (* = needed)"}
     spec = [
         ("threatlocker_post_portalapi_computer_computer_get_download", "POST", "Computer/ComputerGetDownload", "Computer Get Download", [], json_body),
         ("threatlocker_get_portalapi_computer_computer_signed_script_download", "GET", "Computer/ComputerSignedScriptDownload",

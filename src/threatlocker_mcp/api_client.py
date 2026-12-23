@@ -386,15 +386,15 @@ def _error_message(resp: httpx.Response, path: str, secrets: list[str] | None = 
     try:
         payload = resp.json()
     except ValueError:
-        text = _redact(resp.text.strip(), secrets)
-        return f"{fallback}: {text[:300]}" if text else fallback
+        text = _redact(resp.text.strip()[:600], secrets)[:300]
+        return f"{fallback}: {text}" if text else fallback
     if isinstance(payload, str) and payload:
-        return f"{fallback}: {_redact(payload, secrets)[:300]}"
+        return f"{fallback}: {_redact(payload[:600], secrets)[:300]}"
     if isinstance(payload, dict):
         for key in ("message", "Message", "title", "error", "detail"):
             value = payload.get(key)
             if isinstance(value, str) and value:
                 errors = payload.get("errors")
-                extra = f" ({_redact(json.dumps(errors), secrets)[:300]})" if isinstance(errors, dict) and errors else ""
-                return f"{fallback}: {_redact(value, secrets)[:300]}{extra}"
+                extra = f" ({_redact(json.dumps(errors, ensure_ascii=False)[:600], secrets)[:300]})" if isinstance(errors, dict) and errors else ""
+                return f"{fallback}: {_redact(value[:600], secrets)[:300]}{extra}"
     return fallback
