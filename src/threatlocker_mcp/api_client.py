@@ -158,6 +158,7 @@ class ThreatLockerCredentials:
 class Page:
     data: Any
     pagination: dict | None
+    status: int = 200
 
 
 class ThreatLockerClient:
@@ -232,19 +233,26 @@ class ThreatLockerClient:
         params: dict[str, Any] | None = None,
         json_body: Any = None,
         headers: dict[str, str] | None = None,
+        side_effect: bool | None = None,
+        empty_unknown: bool = False,
         **_unused: Any,
     ) -> Any:
         """Generic call for spec-generated tools; paths come from the spec ("/portalapi/...").
 
-        Only GET is retried on transient failures; every other method is sent once.
+        Only GET is retried on transient failures; every other method is sent once. side_effect says whether the
+        call changes data (it decides the wording of a failure); by default every method but GET does.
         """
         if not path.startswith("/portalapi/"):
             raise ValueError("path must start with /portalapi/")
         rel = path[len("/portalapi/"):]
         page = await self._send(
             method, rel, params=params, body=json_body, headers=headers,
-            idempotent=method == "GET" and not rel.startswith(_STATE_CHANGING_GET_PREFIXES),
+            idempotent=method == "GET" and not side_effect and not rel.startswith(_STATE_CHANGING_GET_PREFIXES),
+            write=side_effect,
         )
+        if empty_unknown and page.status != 204 and page.data is None:
+            # a create that answers with nothing: the new record's id is missing, so the outcome is not known
+            raise ThreatLockerError(0, _WRITE_UNKNOWN + "ThreatLocker returned an empty response.")
         return page.data
 
     async def _send(
@@ -255,7 +263,9 @@ class ThreatLockerClient:
         body: Any = None,
         headers: dict[str, str] | None = None,
         idempotent: bool = True,
+        write: bool | None = None,
     ) -> Page:
+        write = (not idempotent) if write is None else write  # a read sent as a POST is not retried but is no write
         instance = await self.resolve_instance()
         url = f"{API_URL_TEMPLATE.format(instance=instance)}/{path.strip('/')}"
         query = {k: _param_value(v) for k, v in (params or {}).items() if v is not None}
@@ -299,16 +309,16 @@ class ThreatLockerClient:
                     await asyncio.sleep(delay)
                     continue
             if error is not None:
-                if not idempotent:
+                if write:
                     error = ThreatLockerError(0, _write_message(0, error.message))
                 raise error
             assert resp is not None
             if resp.status_code >= 400 or (not idempotent and resp.status_code >= 300):
                 message = _error_message(resp, path)
-                if not idempotent:
+                if write:
                     message = _write_message(resp.status_code, message)
                 raise ThreatLockerError(resp.status_code, message)
-            return Page(_parse_body(resp), _pagination(resp))
+            return Page(_parse_body(resp), _pagination(resp), resp.status_code)
 
 
 def _param_value(value: Any) -> Any:

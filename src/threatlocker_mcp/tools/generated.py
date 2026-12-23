@@ -3,7 +3,8 @@
 Every generated tool (reads included) is shipped switched off: it carries
 _meta.requiresExplicitGrant=true and is listed and run only for requests that ask for it
 (explicit.py). Without a check_grant callable none is registered at all.
-Write and high_risk tools additionally need confirm=true. Responses are trimmed.
+Responses are trimmed. Write, delete and restricted-read tools carry the review in generated_writes.py and
+are not registered until SERVED lists their class.
 """
 import inspect
 import json
@@ -17,6 +18,9 @@ from pydantic import Field
 from . import explicit
 from .generated_ops import OPS
 from . import generated_ops as _gops
+from . import generated_writes as _gw
+
+_gw.apply(OPS)
 
 # optional vendor-wide extra parameter on every tool, e.g. {"name": "organization_id", "kwarg": "organization_id", "desc": "..."};
 # passed to client.request(<kwarg>=value) when set.
@@ -73,10 +77,24 @@ def _deep(prefix: str, v: Any, out: dict) -> None:
         out[prefix] = v
 
 
-def render(data: Any) -> str:
+def _scrub(o: Any) -> Any:
+    """Drop keys that hold a key, password or token, at any depth."""
+    if isinstance(o, dict):
+        return {k: _scrub(v) for k, v in o.items() if not _gw.SECRET_KEY.search(str(k))}
+    if isinstance(o, list):
+        return [_scrub(v) for v in o]
+    return o
+
+
+def render(data: Any, paged: bool = False) -> str:
     text = json.dumps(slim(data), ensure_ascii=False, separators=(",", ":"))
     if len(text) > MAX_CHARS:
-        text = json.dumps({"truncated": True, "partial": text[:MAX_CHARS]}, ensure_ascii=False)
+        extra = {"how_to_continue": _gw.PAGED_HINT} if paged else {}
+        text = json.dumps({"truncated": True, **extra, "partial": text[:MAX_CHARS]}, ensure_ascii=False)
+    elif paged and "_truncated" in text:
+        data = slim(data)
+        if isinstance(data, dict):
+            text = json.dumps({**data, "how_to_continue": _gw.PAGED_HINT}, ensure_ascii=False, separators=(",", ":"))
     return text
 
 
@@ -107,8 +125,9 @@ def _ptype(p):
 
 def _build_fn(op, client_factory, check_grant, guard=None):
     gated = True  # every generated tool is off by default (lead supplement 2026-12-22 11:45), reads included
-    confirm_needed = op["cls"] in ("write", "high_risk")
-    is_write = confirm_needed or op["method"] != "GET"  # writes (incl. GET-typed writes) are never marked retryable
+    is_write = op["cls"] in ("write", "high_risk")  # writes (incl. GET-typed writes) are sent once
+    review = op.get("review")
+    paged = bool(review) and not is_write
     sig = []
     for p in op["params"]:
         desc = p["desc"] or p["wire"]
@@ -131,17 +150,18 @@ def _build_fn(op, client_factory, check_grant, guard=None):
             sig.append(inspect.Parameter("body", inspect.Parameter.KEYWORD_ONLY, annotation=ann))
         else:
             sig.append(inspect.Parameter("body", inspect.Parameter.KEYWORD_ONLY, default=None, annotation=ann | None))
-    if confirm_needed:
-        sig.append(inspect.Parameter(
-            "confirm", inspect.Parameter.KEYWORD_ONLY, default=False,
-            annotation=Annotated[bool, Field(description="Must be true to execute this change")]))
     sig.sort(key=lambda x: x.default is not inspect.Parameter.empty)
 
     async def fn(**kw):
         if gated and (check_grant is None or check_grant(op["name"]) is not True):
             return error_envelope("unauthorized", "Explicit grant required")
-        if confirm_needed and kw.pop("confirm", False) is not True:
-            return error_envelope("invalid_argument", "Explicit confirmation required (confirm=true)")
+        if review:
+            missing = [p["wire"] for p in op["params"] if p["py"] in review["req_params"] and kw.get(p["py"]) in (None, "")]
+            if missing:
+                return error_envelope("invalid_argument", f"Required: {', '.join(missing)}")
+            problem = _body_problem(review, kw.get("body"))
+            if problem:
+                return error_envelope("invalid_argument", problem)
         client = client_factory()
         if client is None:
             return error_envelope("not_configured", "No credentials configured for this vendor.")
@@ -188,8 +208,9 @@ def _build_fn(op, client_factory, check_grant, guard=None):
             kwargs[EXTRA_PARAM["kwarg"]] = kw[EXTRA_PARAM["name"]]
         if op.get("scopes"):
             kwargs["scopes"] = op["scopes"]
-        if confirm_needed and op["method"] == "GET":  # GET-typed operation that changes state: client must not retry it
-            kwargs["side_effect"] = True
+        if review and review.get("create"):
+            kwargs["empty_unknown"] = True  # a create must answer with the new record; an empty 200 is an unknown outcome
+        kwargs["side_effect"] = is_write  # a write is never retried and reports an unknown outcome; a read POST is a read
         if guard is not None and op.get("g"):
             kwargs["op"] = op
             kwargs["args"] = dict(kw)
@@ -207,7 +228,9 @@ def _build_fn(op, client_factory, check_grant, guard=None):
         try:
             data = await client.request(op["method"], path, **kwargs)
         except httpx.HTTPError:
-            return error_envelope("upstream_error", "Network error calling the vendor API.", not is_write)
+            if is_write:
+                return error_envelope("upstream_error", "The change may have been carried out already. Check the current state before sending it again.")
+            return error_envelope("upstream_error", "Network error calling the vendor API.", op["method"] == "GET")
         except Exception as exc:  # vendor client errors carry status_code
             st = getattr(exc, "status_code", None)
             if st is None:
@@ -216,19 +239,35 @@ def _build_fn(op, client_factory, check_grant, guard=None):
                     409: "conflict", 422: "invalid_argument", 429: "rate_limited"}.get(st, "upstream_error")
             if getattr(exc, "_code", None) and callable(getattr(exc, "to_envelope", None)):
                 return exc.to_envelope()  # vendor error with an explicit, actionable code (e.g. delegation not configured)
-            msg = str(exc)
-            if is_write:
-                msg = "Could not confirm the change. Verify before retrying."
-            return error_envelope(code, msg, (not is_write) and (st == 429 or st >= 500), st)
+            if is_write:  # the client already says whether the change may have run; only a 429 is safe to repeat
+                return error_envelope(code, getattr(exc, "message", None) or str(exc), st == 429, st)
+            return error_envelope(code, str(exc), op["method"] == "GET" and (st == 429 or st >= 500), st)
         if data is None:
             return json.dumps({"ok": True})
-        return render(data)
+        return render(_scrub(data) if review else data, paged)
 
     fn.__signature__ = inspect.Signature(sig, return_annotation=str)
     fn.__annotations__ = {q.name: q.annotation for q in sig} | {"return": str}  # fastmcp>=2 reads annotations, not __signature__
     fn.__name__ = op["name"]
     fn.__doc__ = op["summary"] or op["name"]
     return fn
+
+
+def _body_problem(review, body):
+    """What is wrong with the request body for a reviewed operation, or None."""
+    need = review["req_body"]
+    if need:
+        if not isinstance(body, dict):
+            return "body must be a JSON object with: " + ", ".join(need)
+        absent = [k for k in need if body.get(k) in (None, "", [])]
+        if absent:
+            return "body needs: " + ", ".join(absent)
+    check = review["check"]
+    if check and body is not None:
+        return check(body)
+    if check and body is None:
+        return "body is required"
+    return None
 
 
 def _add_tool(mcp, fn, **kw):
@@ -246,14 +285,20 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, 
             continue
         if op["cls"] not in served:
             continue
+        if op["status"] != "ready":
+            continue  # secrets, unknown content, broken or duplicated operations stay out, and so does anything not reviewed
         if check_grant is None:
             continue  # all generated tools (reads too) are only registered behind the grant gate
         if op.get("g") and guard is None:
             continue  # guarded ops are never exposed without their guardrail hook (fail closed)
         gated = True
         meta = {"category": "generated", "tags": ["generated", op["cls"]], "requiresExplicitGrant": gated}
-        note = {"read": "", "restricted_read": " [sensitive data]", "write": " [write: needs confirm=true]",
-                "high_risk": " [high risk: needs confirm=true]"}[op["cls"]]
+        if op["cls"] == "read":
+            note = ""
+        else:
+            kind = {"restricted_read": "sensitive data", "write": "changes data",
+                    "high_risk": "deletes data" if op["method"] == "DELETE" else "high risk, changes data"}[op["cls"]]
+            note = f" [{kind}] {_gw.NOT_TESTED}"
         _add_tool(
             mcp,
             _build_fn(op, client_factory, check_grant, guard),
@@ -263,4 +308,4 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, 
             meta=meta,
         )
     if check_grant is not None:
-        explicit.install(mcp, [op["name"] for op in OPS if op["name"] not in existing and op["cls"] in served])
+        explicit.install(mcp, [op["name"] for op in OPS if op["name"] not in existing and op["cls"] in served and op["status"] == "ready"])

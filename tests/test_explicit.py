@@ -87,5 +87,5 @@ def test_nothing_is_open_outside_a_request():
 @pytest.mark.parametrize("cls", ["write", "high_risk", "restricted_read"])
 def test_the_header_does_not_open_writes_or_secrets(rpc, cls):
     for name in [op["name"] for op in OPS if op["cls"] == cls]:
-        assert rpc("tools/call", {"name": name, "arguments": {"confirm": True}}, OPEN)["isError"]
+        assert rpc("tools/call", {"name": name, "arguments": {}}, OPEN)["isError"]
     assert not rpc.sent
