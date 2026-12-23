@@ -52,6 +52,7 @@ async def test_unknown_outcome_says_it_may_have_run(monkeypatch, tool, args, pat
     message = result["error"]["message"].lower()
     assert "may have been carried out already" in message
     assert "check" in message
+    assert result["error"]["retryable"] is False
     assert len(rec.calls(path)) == 1
     if case == "redirect":
         assert len(rec.requests) == len(rec.calls(path)) + len(rec.calls("ApprovalRequest/ApprovalRequestGetById"))
@@ -135,3 +136,21 @@ async def test_client_never_follows_redirects_on_a_write(monkeypatch):
     client = api_client.ThreatLockerClient(CREDS, http)
     await client.post("RingfencePolicy/OptIn", None, idempotent=False)
     assert seen.get("follow_redirects") is False
+
+
+@pytest.mark.parametrize("status", [301, 307, 308, 500, 502])
+@pytest.mark.parametrize("tool,args,path", WRITES)
+async def test_unknown_status_is_not_retryable(monkeypatch, tool, args, path, status):
+    rec = Recorder(GET_DTO | {f"POST {path}": lambda r: httpx.Response(status, headers={"Location": "https://example.com/x"})})
+    result = await _call(monkeypatch, rec, tool, args)
+    assert result["error"]["retryable"] is False
+    assert "may have been carried out already" in result["error"]["message"]
+    assert len(rec.calls(path)) == 1
+
+
+@pytest.mark.parametrize("tool,args,path", WRITES)
+async def test_timeout_is_not_retryable(monkeypatch, tool, args, path):
+    rec = Recorder(GET_DTO | {f"POST {path}": _raise(httpx.ReadTimeout("slow"))})
+    result = await _call(monkeypatch, rec, tool, args)
+    assert result["error"]["retryable"] is False
+    assert len(rec.calls(path)) == 1

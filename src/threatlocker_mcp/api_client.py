@@ -128,13 +128,16 @@ def _write_message(status: int, message: str) -> str:
 
 
 class ThreatLockerError(Exception):
-    def __init__(self, status_code: int, message: str):
+    def __init__(self, status_code: int, message: str, write: bool = False):
         self.status_code = status_code
         self.message = message
+        self.write = write
         super().__init__(f"ThreatLocker API error {status_code}: {message}")
 
     def to_envelope(self) -> str:
         code, retryable = classify_status(self.status_code)
+        if self.write and self.status_code != 429:
+            retryable = False  # a write with an unknown outcome must not be resent blindly
         return error_envelope(code, self.message, retryable)
 
 
@@ -300,14 +303,14 @@ class ThreatLockerClient:
                     continue
             if error is not None:
                 if not idempotent:
-                    error = ThreatLockerError(0, _write_message(0, error.message))
+                    error = ThreatLockerError(0, _write_message(0, error.message), write=True)
                 raise error
             assert resp is not None
             if resp.status_code >= 400 or (not idempotent and resp.status_code >= 300):
                 message = _error_message(resp, path)
                 if not idempotent:
                     message = _write_message(resp.status_code, message)
-                raise ThreatLockerError(resp.status_code, message)
+                raise ThreatLockerError(resp.status_code, message, write=not idempotent)
             return Page(_parse_body(resp), _pagination(resp))
 
 

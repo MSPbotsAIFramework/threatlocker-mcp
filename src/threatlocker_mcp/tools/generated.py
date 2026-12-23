@@ -25,6 +25,7 @@ EXTRA_PARAM = getattr(_gops, "EXTRA_PARAM", None)
 # Classes that are registered at all. The header that opens gated tools can be set by any caller (explicit.py), so it is
 # no protection for tools that change data or return secrets: those stay out until something stronger decides (T-725).
 SERVED = ("read",)
+UNTESTED = True  # no live account has run these tools yet
 
 MAX_CHARS = 24000
 MAX_ITEMS = 50
@@ -252,8 +253,9 @@ def register(mcp, client_factory, *, check_grant=None, existing=(), guard=None, 
             continue  # guarded ops are never exposed without their guardrail hook (fail closed)
         gated = True
         meta = {"category": "generated", "tags": ["generated", op["cls"]], "requiresExplicitGrant": gated}
+        untested = " [not yet tested with a live account]" if UNTESTED else ""
         note = {"read": "", "restricted_read": " [sensitive data]", "write": " [write: needs confirm=true]",
-                "high_risk": " [high risk: needs confirm=true]"}[op["cls"]]
+                "high_risk": " [high risk: needs confirm=true]"}[op["cls"]] + untested
         _add_tool(
             mcp,
             _build_fn(op, client_factory, check_grant, guard),

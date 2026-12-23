@@ -220,6 +220,7 @@ async def test_gating_and_meta(name):
     tool = await _get_tool(app, name)
     gated = True
     assert tool.meta["requiresExplicitGrant"] is gated
+    assert "[not yet tested with a live account]" in tool.description
     assert _ann_get(tool, "readOnlyHint") is (op["cls"] in ("read", "restricted_read"))
     if op["method"] == "DELETE":
         assert _ann_get(tool, "destructiveHint") is True
