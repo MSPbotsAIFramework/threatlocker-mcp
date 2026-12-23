@@ -2215,7 +2215,7 @@ OPS = [{'name': 'threatlocker_get_portalapi_action_log_action_log_get_all_526142
  {'name': 'threatlocker_post_portalapi_report_report_get_dynamic_data',
   'method': 'POST',
   'path': '/portalapi/Report/ReportGetDynamicData',
-  'cls': 'read',
+  'cls': 'restricted_read',
   'summary': 'Generate report data.',
   'params': [{'py': 'managed_organization_id',
               'wire': 'ManagedOrganizationId',
