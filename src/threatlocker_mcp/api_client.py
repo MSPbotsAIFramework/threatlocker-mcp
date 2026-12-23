@@ -112,6 +112,21 @@ def classify_status(status_code: int) -> tuple[str, bool]:
 _STATE_CHANGING_GET_PREFIXES = ("RingfencePolicy/ConvertLegacyRingfencePolicy/",)
 
 
+_WRITE_UNKNOWN = (
+    "The change may have been carried out already. Check the current state before sending it again. "
+)
+_WRITE_RATE_LIMITED = "The change was not carried out. Wait a bit and send again. "
+
+
+def _write_message(status: int, message: str) -> str:
+    """Prefix a failed write's message by what is known about its outcome."""
+    if status == 429:
+        return _WRITE_RATE_LIMITED + message
+    if status == 0 or status >= 500 or 300 <= status < 400:
+        return _WRITE_UNKNOWN + message
+    return message  # other 4xx: the vendor's own reason, nothing was changed
+
+
 class ThreatLockerError(Exception):
     def __init__(self, status_code: int, message: str):
         self.status_code = status_code
@@ -252,7 +267,10 @@ class ThreatLockerClient:
             resp: httpx.Response | None = None
             error: ThreatLockerError | None = None
             try:
-                resp = await self._client().request(method, url, params=query, json=body, headers=all_headers)
+                # Never follow a redirect: a write must go out exactly once, to the URL we chose.
+                resp = await self._client().request(
+                    method, url, params=query, json=body, headers=all_headers, follow_redirects=False
+                )
                 status = resp.status_code
             except httpx.TimeoutException:
                 status, error = 0, ThreatLockerError(0, f"Timed out calling ThreatLocker ({method} {path})")
@@ -281,10 +299,15 @@ class ThreatLockerClient:
                     await asyncio.sleep(delay)
                     continue
             if error is not None:
+                if not idempotent:
+                    error = ThreatLockerError(0, _write_message(0, error.message))
                 raise error
             assert resp is not None
-            if resp.status_code >= 400:
-                raise ThreatLockerError(resp.status_code, _error_message(resp, path))
+            if resp.status_code >= 400 or (not idempotent and resp.status_code >= 300):
+                message = _error_message(resp, path)
+                if not idempotent:
+                    message = _write_message(resp.status_code, message)
+                raise ThreatLockerError(resp.status_code, message)
             return Page(_parse_body(resp), _pagination(resp))
 
 
