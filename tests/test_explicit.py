@@ -61,7 +61,7 @@ def tools(result):
 
 def test_all_four_classes_are_gated():
     assert {op["cls"] for op in SERVED_OPS} == {"read", "restricted_read", "write", "high_risk"}
-    assert len(GATED) == 84
+    assert len(GATED) == 88
 
 
 def test_listed_only_with_the_header(rpc):

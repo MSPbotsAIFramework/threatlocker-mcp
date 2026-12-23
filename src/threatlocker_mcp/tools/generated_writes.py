@@ -178,7 +178,7 @@ REVIEW = {
     "UploadRequest/UploadRequestGet": _w("Read an upload request (a POST that changes nothing)."),
     # ---- returns a secret in clear text (served as restricted reads / high risk, see REVEALS)
     "ActionLog/ActionLogGetFileDownloadDetailsById": _w(
-        "Read the download details of a file seen in the audit log, including its download link."),
+        "Read the download details of a file seen in the audit log, including its download link.", req_params=["e_action_log_id"]),
     "ApprovalRequest/ApprovalRequestGetFileDownloadDetailsById": _w(
         "Read the download details of the file of an approval request, including its download link.",
         req_params=["approval_request_id"]),
@@ -188,6 +188,17 @@ REVIEW = {
     "Organization/OrganizationUpdateAuthKeyById": _w(
         "Generate a new organization auth key and return it. The old key stops working at once and cannot be restored; every agent "
         "or integration using it must be updated.", create=True),
+    "Computer/ComputerGetDownload": _w(
+        "Get the agent installer download for a computer group (a POST that changes nothing): the installer details, which "
+        "carry the download link and the install key. Body: platform, apiKey, brand, groupName, fileType, isUpdate.",
+        ["platform", "groupName", "fileType"]),
+    "Computer/ComputerSignedScriptDownload": _w(
+        "Download the signed login script text; it embeds the organization's install key. The text is cut at 2000 characters."),
+    "Computer/ComputerUnSignedScriptDownload": _w(
+        "Download the unsigned login script text; it embeds the organization's install key. The text is cut at 2000 characters."),
+    "Computer/ComputerSamplePathDownload": _w(
+        "Download the sample batch file text for an install key (authKey is a query value); the text embeds that key. "
+        "The text is cut at 2000 characters.", req_params=["auth_key"]),
     # ---- content not documented: served with the usual scrubbing
     "ActionLog/ActionLogGetTestingEnvironmentDetailsById": _w(
         "Read the VDI test-environment details of a file (the response layout is not documented by the vendor).", ["approvalRequestId"]),
@@ -215,7 +226,9 @@ REVIEW = {
 
 REVEALS = frozenset((
     "ActionLog/ActionLogGetFileDownloadDetailsById", "ApprovalRequest/ApprovalRequestGetFileDownloadDetailsById",
-    "ComputerGroup/ComputerGroupGetForDownload", "Organization/OrganizationUpdateAuthKeyById"))
+    "ComputerGroup/ComputerGroupGetForDownload", "Organization/OrganizationUpdateAuthKeyById",
+    "Computer/ComputerGetDownload", "Computer/ComputerSignedScriptDownload", "Computer/ComputerUnSignedScriptDownload",
+    "Computer/ComputerSamplePathDownload"))
 BOOL_BODY = frozenset(("Computer/ComputerUpdateShouldRestartByOrganization", "Computer/ComputerRemoveDuplicate"))
 
 _CAMEL = re.compile(r"(?<!^)(?=[A-Z])")
@@ -262,3 +275,27 @@ def _body_problem(review, body):
     if check and body is None:
         return "body is required"
     return None
+
+
+# Operations the generator left out (downloads); built here so they go through the same review. ComputerGetDownloadStream
+# (a binary installer stream) is not made: a tool cannot carry it, ComputerGetDownload returns the details and link.
+def _param(py, wire, loc, desc, req=False):
+    return {"py": py, "wire": wire, "loc": loc, "req": req, "type": "string", "item": None, "enum": None, "csv": False, "desc": desc}
+
+
+def extra_ops(template):
+    headers = [p for p in template["params"] if p["loc"] == "header"]
+    q = lambda *ps: [_param(*x) for x in ps] + [dict(h) for h in headers]  # noqa: E731
+    json_body = {"kind": "json", "req": False, "ct": "application/json",
+                 "desc": "JSON object with fields: platform*, apiKey, brand, groupName*, fileType*, isUpdate (* = needed)"}
+    spec = [
+        ("threatlocker_post_portalapi_computer_computer_get_download", "POST", "Computer/ComputerGetDownload", "Computer Get Download", [], json_body),
+        ("threatlocker_get_portalapi_computer_computer_signed_script_download", "GET", "Computer/ComputerSignedScriptDownload",
+         "Download Login Script", [("brand", "brand", "query", "Brand name")], None),
+        ("threatlocker_get_portalapi_computer_computer_unsigned_script_download", "GET", "Computer/ComputerUnSignedScriptDownload",
+         "Download Unsigned Login Script", [("brand", "brand", "query", "Brand name")], None),
+        ("threatlocker_get_portalapi_computer_computer_sample_path_download", "GET", "Computer/ComputerSamplePathDownload",
+         "Download Sample Batch File", [("brand", "brand", "query", "Brand name"), ("auth_key", "authKey", "query", "Install key to embed")], None),
+    ]
+    return [{"name": n, "method": m, "path": "/portalapi/" + k, "cls": "restricted_read", "summary": sm, "params": q(*ps), "body": b, "oid": ""}
+            for n, m, k, sm, ps, b in spec]

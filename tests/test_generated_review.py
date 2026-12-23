@@ -8,7 +8,7 @@ from threatlocker_mcp.tools.generated_ops import OPS
 def test_every_class_is_served_and_nothing_is_held_back_for_a_secret():
     assert SERVED == ("read", "restricted_read", "write", "high_risk")
     assert NEVER_SERVED == frozenset()
-    assert sum(op["cls"] in SERVED and op["name"] not in EXCLUDED for op in OPS) == 83
+    assert sum(op["cls"] in SERVED and op["name"] not in EXCLUDED for op in OPS) == 87
 
 
 def test_a_report_of_unknown_content_is_served_with_the_usual_scrubbing():

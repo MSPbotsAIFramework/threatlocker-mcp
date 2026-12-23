@@ -143,7 +143,7 @@ def test_every_class_is_registered_and_the_excluded_are_not():
     held = {o["name"] for o in OPS if o["status"] != "ready"}
     assert held and held == set(G.EXCLUDED) and not held & names
     assert not [o["name"] for o in OPS if o["cls"] != "read" and o["status"] == "unreviewed"]
-    assert len(WRITES) == 30 and len(RESTRICTED) == 14 and len(REVEAL) == 4 and len(READS) == 39
+    assert len(WRITES) == 30 and len(RESTRICTED) == 18 and len(REVEAL) == 8 and len(READS) == 39
 
 
 def test_nothing_is_registered_without_the_grant_gate():
@@ -245,10 +245,14 @@ async def test_a_write_is_never_retried_or_redirected(op):
 
 
 @pytest.mark.parametrize("op", [o for o in WRITES if not o["review"]["create"]], ids=ids([o for o in WRITES if not o["review"]["create"]]))
-async def test_a_change_with_an_empty_answer_is_ok(op):
-    for status in (200, 204):
-        use(httpx.Response(status))
-        assert await call(op) == {"ok": True}
+async def test_a_change_with_a_204_is_ok_and_an_empty_200_is_unknown(op):
+    use(httpx.Response(204))
+    assert await call(op) == {"ok": True}
+    for raw_body in (b"", b"  \n", b"null"):
+        up = use(httpx.Response(200, content=raw_body))
+        err = (await call(op))["error"]
+        assert err["retryable"] is False and UNKNOWN_WORDS.search(err["message"]), err
+        assert len(up.requests) == 1
 
 
 @pytest.mark.parametrize("raw_body", [b"", b"  \n", b"null"])
@@ -483,9 +487,9 @@ async def test_a_reveal_tool_does_not_log_or_report_the_secret(op, caplog):
     assert "S-" not in caplog.text
 
 
-# ---- the four tools that return a secret in clear text
+# ---- the eight tools that return a secret in clear text
 
-def test_the_four_reveal_tools_are_the_known_ones():
+def test_the_eight_reveal_tools_are_the_known_ones():
     assert sorted(key(o) for o in REVEAL) == sorted(W.REVEALS)
     assert {o["cls"] for o in REVEAL} <= {"restricted_read", "high_risk"}
     assert all(o["cls"] in G.SERVED for o in REVEAL)
@@ -519,14 +523,15 @@ async def test_the_same_payload_never_comes_out_of_another_tool(op):
 
 
 @pytest.mark.parametrize("op", REVEAL, ids=ids(REVEAL))
-async def test_a_cut_reveal_answer_says_how_to_continue(op):
+async def test_a_cut_reveal_answer_says_it_has_no_paging(op):
     use(httpx.Response(200, json={"rows": [{"blob": "z" * 500} for _ in range(60)]}))
     out = await call(op, args_for(op))
-    assert out["truncated"] is True and out["how_to_continue"] == W.PAGED_HINT and "pageNumber" in out["how_to_continue"]
+    assert out["truncated"] is True and "no paging" in out["note"] and "pageNumber" not in json.dumps(out["note"])
+    assert "how_to_continue" not in out
 
 
 def test_the_auth_key_rotation_is_a_create_that_needs_an_answer():
-    (op,) = [o for o in REVEAL if o["method"] == "POST"]
+    (op,) = [o for o in REVEAL if key(o) == "Organization/OrganizationUpdateAuthKeyById"]
     assert op["review"]["create"] and "cannot be restored" in op["review"]["desc"]
 
 
@@ -534,28 +539,34 @@ def test_the_auth_key_rotation_is_a_create_that_needs_an_answer():
 
 def test_no_tool_filter_name_is_a_withheld_name():
     """A parameter named like a withheld field (a sort, filter or include) would let the caller steer or infer it."""
-    named = [(o["name"], p["py"]) for o in REGISTERED for p in o["params"] if N_PATTERN.search(p["wire"]) or N_PATTERN.search(p["py"])]
+    named = [(o["name"], p["py"]) for o in REGISTERED for p in o["params"] if _dropped(p["wire"]) or _dropped(p["py"])]
     reveal = next(o for o in REGISTERED if key(o) == "ComputerGroup/ComputerGroupGetForDownload")["name"]
     audit = next(o for o in REGISTERED if key(o) == "SystemAudit/SystemAuditGetLoginAttemptFiltersForHealthCenter")["name"]
-    # install_key is an input of a reveal tool; after_keys is a keyset paging cursor, not a field
-    assert sorted(named) == sorted([(reveal, "install_key"), (audit, "after_keys")])
+    sample = next(o for o in REGISTERED if key(o) == "Computer/ComputerSamplePathDownload")["name"]
+    # install_key and auth_key are inputs of reveal tools; after_keys is a keyset paging cursor, not a field
+    assert sorted(named) == sorted([(reveal, "install_key"), (audit, "after_keys"), (sample, "auth_key")])
 
 
 N_PATTERN = re.compile(N.DROP_PATTERN, re.I)
 
-MUST_DROP = """password userPassword apiSecret clientSecret secretKey licenseKey installKey authKey key keyId access_key_id
-api_key privateKey downloadUrl access_token refreshToken pwd otp credentials""".split()
-KEEP = "keyboard monkey turkey name id computerId organizationName linkedPolicyId computerName".split()
+
+def _dropped(name):  # slim() matches the lower-cased key
+    return bool(N_PATTERN.search(name.lower()))
+
+
+MUST_DROP = """password userPassword apiSecret clientSecret secretKey licenseKey installKey authKey key access_key_id
+api_key privateKey downloadUrl access_token refreshToken pwd otp credentials access_key_id""".split()
+KEEP = "keyboard monkey turkey name id computerId organizationName linkedPolicyId computerName keyId".split()
 
 
 @pytest.mark.parametrize("name", MUST_DROP)
 def test_secret_names_are_dropped(name):
-    assert N_PATTERN.search(name), name
+    assert _dropped(name), name
 
 
 @pytest.mark.parametrize("name", KEEP)
 def test_plain_names_are_kept(name):
-    assert not N_PATTERN.search(name), name
+    assert not _dropped(name), name
 
 
 def test_the_scrub_is_deep_and_goes_through_lists():
@@ -583,3 +594,178 @@ async def test_a_read_post_failure_does_not_talk_about_a_change(op):
         use(reply)
         msg = (await call(op, args_for(op)))["error"]["message"]
         assert "The change" not in msg
+
+
+# ---- review fixes: camelCase names, pairs, overwrites, logs, downloads
+
+CAMEL_SECRETS = "sessionKey enrollmentKey ProxyPwd agentOtp proxyPass proxyAuth computerKey secureKey".split()
+HARMLESS = "monkey keyboard turkey hotkeyCount description bypass passed linkSpeed".split()
+PAIR_LEAKS = [{"key": "Password", "value": "S-x"}, {"settingName": "proxyPassword", "settingValue": "S-x"},
+              {"name": "Install Key", "value": "S-x"}, {"fieldName": "api-key", "display": "S-x"}]
+PLAIN_READ = next(o for o in READS if o["method"] == "GET")
+PLAIN_RESTRICTED = next(o for o in RESTRICTED if o["name"] not in N._REVEAL_NAMES)
+PLAIN_WRITE = next(o for o in WRITES if o["name"] not in N._REVEAL_NAMES and not o["review"]["create"])
+SHAPED = [PLAIN_READ, PLAIN_RESTRICTED, PLAIN_WRITE]
+
+
+@pytest.mark.parametrize("op", SHAPED, ids=ids(SHAPED))
+async def test_camel_case_secret_names_are_dropped_and_harmless_ones_kept(op):
+    secret_row = {n: "S-" + n for n in CAMEL_SECRETS}
+    harmless_row = {n: "keep-" + n for n in HARMLESS if not (n == "linkSpeed" and op["cls"] != "read")}
+    use(httpx.Response(200, json={"data": [{**secret_row, **harmless_row}], "wrapper": {**secret_row, "id": 5}}))
+    out = await raw(op, args_for(op))
+    assert "S-" not in out, out
+    for n in harmless_row:
+        assert "keep-" + n in out, (n, out)
+
+
+async def test_a_link_name_is_only_dropped_where_links_are():
+    use(httpx.Response(200, json={"linkSpeed": "fast", "id": 1}))
+    assert "fast" in await raw(PLAIN_READ, args_for(PLAIN_READ))
+    assert "fast" not in await raw(PLAIN_WRITE, args_for(PLAIN_WRITE))
+
+
+@pytest.mark.parametrize("pair", PAIR_LEAKS)
+@pytest.mark.parametrize("op", SHAPED, ids=ids(SHAPED))
+async def test_a_name_value_pair_naming_a_secret_loses_its_value(op, pair):
+    use(httpx.Response(200, json={"settings": [pair, {"key": "color", "value": "keep-blue"}], "id": 1}))
+    out = await raw(op, args_for(op))
+    assert "S-x" not in out and "keep-blue" in out, out
+
+
+@pytest.mark.parametrize("pair", PAIR_LEAKS)
+def test_pairs_are_dropped_by_shape_for_every_class(pair):
+    for op in SHAPED:
+        out = N.shape(op, {}, {"rows": [pair]})
+        assert "S-x" not in out, (op["cls"], out)
+
+
+async def test_a_reveal_tool_keeps_its_pairs():
+    op = next(o for o in REVEAL if o["method"] == "GET")
+    use(httpx.Response(200, json={"key": "Password", "value": "S-x"}))
+    assert await call(op, args_for(op)) == {"key": "Password", "value": "S-x"}
+
+
+OVERWRITE_KEYS = ["Tag/TagUpdate", "RingfencePolicy/ConvertLegacyRingfencePolicy/{applicationId}",
+                  "ApprovalRequest/ApprovalRequestUpdateForTakeOwnership"]
+
+
+@pytest.mark.parametrize("path", OVERWRITE_KEYS)
+def test_overwriting_operations_are_marked_destructive(path):
+    (op,) = [o for o in REGISTERED if key(o) == path]
+    a = APP._tool_manager.get_tool(op["name"]).annotations
+    assert op["name"] in N.OVERWRITES
+    assert a.destructiveHint is True and a.readOnlyHint is False
+
+
+def test_only_the_overwrites_are_added_to_the_destructive_set():
+    assert {key(o) for o in OPS if o["name"] in N.OVERWRITES} == set(OVERWRITE_KEYS)
+
+
+async def test_no_info_log_carries_the_install_key(caplog):
+    op = next(o for o in REVEAL if key(o) == "ComputerGroup/ComputerGroupGetForDownload")
+    caplog.set_level(logging.INFO)
+    use(httpx.Response(200, json={"ok": 1}))
+    args = args_for(op) | {"install_key": "S-INSTALLKEY"}
+    await raw(op, args)
+    assert "S-INSTALLKEY" not in caplog.text and "api-key-123" not in caplog.text
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+
+
+@pytest.mark.parametrize("status", [400, 404, 500])
+async def test_an_error_message_echoing_the_install_key_is_redacted(status):
+    op = next(o for o in REVEAL if key(o) == "ComputerGroup/ComputerGroupGetForDownload")
+    use(httpx.Response(status, json={"message": "Unknown installKey S-INSTALLKEY"}))
+    out = await raw(op, args_for(op) | {"install_key": "S-INSTALLKEY"})
+    assert "S-INSTALLKEY" not in out and "error" in out
+
+
+DOWNLOADS = {k: next(o for o in OPS if key(o) == k) for k in (
+    "Computer/ComputerGetDownload", "Computer/ComputerSignedScriptDownload",
+    "Computer/ComputerUnSignedScriptDownload", "Computer/ComputerSamplePathDownload")}
+
+
+def test_the_download_tools_are_restricted_reveal_tools_without_the_stream():
+    assert all(o["cls"] == "restricted_read" and o["name"] in N._REVEAL_NAMES and o in REGISTERED for o in DOWNLOADS.values())
+    assert not [o for o in OPS if "DownloadStream" in o["path"] and o["name"] in APP._tool_manager._tools]
+    assert {DOWNLOADS[k]["method"] for k in DOWNLOADS} == {"POST", "GET"}
+    assert DOWNLOADS["Computer/ComputerGetDownload"]["method"] == "POST"
+
+
+@pytest.mark.parametrize("path", list(DOWNLOADS))
+def test_a_download_tool_describes_itself_as_a_secret_reveal(path):
+    op = DOWNLOADS[path]
+    tool = APP._tool_manager.get_tool(op["name"])
+    assert tool.description.startswith("Returns a password / secret in plain text.")
+    assert tool.meta["requiresExplicitGrant"] is True and tool.annotations.readOnlyHint is True
+
+
+@pytest.mark.parametrize("path", list(DOWNLOADS))
+async def test_a_download_tool_is_refused_without_the_grant(path):
+    op = DOWNLOADS[path]
+    up = use(httpx.Response(200, json={}))
+    STATE["grant"] = lambda n: n != op["name"]
+    assert (await call(op, args_for(op)))["error"]["code"] == "unauthorized"
+    assert up.requests == []
+
+
+async def test_the_download_post_sends_its_body_to_the_right_path():
+    op = DOWNLOADS["Computer/ComputerGetDownload"]
+    up = use(httpx.Response(200, json={"installKey": "S-ik", "downloadUrl": "https://dl.example/x"}))
+    body = {"platform": 1, "groupName": "g", "fileType": "exe", "brand": "b"}
+    out = await call(op, {"body": body})
+    (req,) = up.requests
+    assert req.method == "POST" and req.url.path == "/portalapi/Computer/ComputerGetDownload"
+    assert json.loads(req.content) == body and req.headers["authorization"] == "api-key-123"
+    assert out == {"installKey": "S-ik", "downloadUrl": "https://dl.example/x"}
+
+
+async def test_the_download_post_needs_its_required_body_fields():
+    op = DOWNLOADS["Computer/ComputerGetDownload"]
+    up = use(httpx.Response(200, json={}))
+    assert "error" in await call(op, {"body": {"brand": "b"}})
+    assert "error" in await call(op, {})
+    assert up.requests == []
+
+
+@pytest.mark.parametrize("path", ["Computer/ComputerSignedScriptDownload", "Computer/ComputerUnSignedScriptDownload"])
+async def test_the_script_downloads_are_gets_with_a_brand_query(path):
+    op = DOWNLOADS[path]
+    up = use(httpx.Response(200, json={"script": "install S-key"}))
+    out = await call(op, {"brand": "acme"})
+    (req,) = up.requests
+    assert req.method == "GET" and req.url.path == "/portalapi/" + path and req.url.params["brand"] == "acme"
+    assert not req.content and "S-key" in json.dumps(out)
+
+
+async def test_the_sample_path_download_needs_auth_key_and_sends_it_as_a_query():
+    op = DOWNLOADS["Computer/ComputerSamplePathDownload"]
+    assert any(p["py"] == "auth_key" and p["req"] and p["wire"] == "authKey" and p["loc"] == "query" for p in op["params"])
+    up = use(httpx.Response(200, json={"text": "S-batch"}))
+    assert "error" in await call(op, {})
+    assert up.requests == []
+    out = await call(op, {"auth_key": "S-KEY", "brand": "acme"})
+    (req,) = up.requests
+    assert req.method == "GET" and req.url.params["authKey"] == "S-KEY" and req.url.params["brand"] == "acme"
+    assert "S-batch" in json.dumps(out)
+
+
+@pytest.mark.parametrize("op", list(DOWNLOADS.values()), ids=list(DOWNLOADS))
+async def test_the_download_secret_appears_only_in_the_download_tools(op, caplog):
+    caplog.set_level(logging.INFO)
+    payload = {"installKey": "PLAIN-ik", "downloadUrl": "https://dl.example/PLAIN", "script": "PLAIN"}
+    use(httpx.Response(200, json=payload))
+    assert "PLAIN-ik" in await raw(op, args_for(op))
+    assert "PLAIN" not in caplog.text
+    for other in NO_REVEAL:
+        use(httpx.Response(200, json=payload))
+        assert "PLAIN-ik" not in await raw(other, args_for(other))
+        break
+    use(httpx.Response(500, json={"message": "PLAIN-ik failed"}))
+    assert "api-key-123" not in await raw(op, args_for(op))
+
+
+async def test_the_action_log_file_download_details_needs_its_id():
+    op = next(o for o in OPS if key(o) == "ActionLog/ActionLogGetFileDownloadDetailsById")
+    assert "e_action_log_id" in op["review"]["req_params"]
+    assert "e_action_log_id" in APP._tool_manager.get_tool(op["name"]).parameters["required"]

@@ -5,6 +5,7 @@ import re
 from . import generated_writes as _gw
 from .generated_ops import OPS
 
+OPS.extend(_gw.extra_ops(OPS[0]))
 _gw.apply(OPS)
 
 UNTESTED = True
@@ -12,16 +13,24 @@ UNTESTED = True
 EXCLUDED = {op["name"]: op["review"]["desc"] for op in OPS if op.get("review") and op["status"] != "ready"}
 EXCLUDED |= {op["name"]: "not reviewed" for op in OPS if op["status"] == "unreviewed"}
 
-# Response keys that hold a password, token, secret, key, link or one-time code are never returned (CamelCase is matched
-# case-sensitively inside the (?-i:...) groups).
+# Response keys that hold a password, token, secret, key, link or one-time code are never returned. slim() matches this
+# against the lower-cased key, so it lists the names instead of looking for CamelCase words.
+_KEY_OWNERS = ("auth|install|api|private|access|license|licence|session|enrollment|encryption|recovery|bitlocker|secure|signing|ssh|"
+               "computer|organization|organisation|group|proxy|agent|registration|client|master|shared|secret|service|user|admin")
 DROP_PATTERN = (
-    r"password|passwd|passphrase|token|secret|credential|auth_?key|install_?key|api_?key|private_?key|access_?key|license_?key|"
+    r"password|passwd|passphrase|pwd|token|secret|credential|bearer|"
+    r"(?:proxy|admin|user|ftp|smtp|db|sql|bind|login)_?(?:pass|auth)$|^pass$|^passcode$|"
     r"(?:download|login|signin|sso|invite|reset|magic)_?(?:url|uri|link)|"
-    r"(?:^|[_\-\s])(?:key|keys|pwd|otp)(?:$|[_\-\s])|"
-    r"(?-i:^(?:[Kk]eys?|[Pp]wd|[Oo]tp)(?=[A-Z0-9_\-]|$)|[a-z0-9](?:Key|Keys|Pwd|Otp)(?![a-z]))"
+    r"(?:^|_)(?:key|keys|otp)(?:_|$)|otp$|(?:" + _KEY_OWNERS + r")_?keys?$"
 )
 
-_URLISH = re.compile(r"(?:^|[_\-\s])(?:url|uri|link|links)(?:$|[_\-\s])|(?-i:^(?:[Uu]rl|[Uu]ri|[Ll]inks?)(?=[A-Z0-9_\-]|$)|[a-z0-9](?:Url|Uri|Links?)(?![a-z]))", re.I)
+_URLISH = re.compile(r"(?:^|[_\-\s])(?:url|uri|link|links)(?:$|[_\-\s])|(?-i:^(?:[Uu]rl|[Uu]ri|[Ll]inks?)(?=[A-Z0-9_\-]|$)|[a-z0-9](?:Url|Uri|Links?)$)", re.I)
+_PAIR_KEYS = frozenset(("key", "name", "label", "fieldname", "field_name", "setting", "settingname", "setting_name", "property",
+                        "propertyname", "property_name", "attribute", "variable", "variablename", "parameter", "param", "paramname"))
+_PAIR_VALUES = frozenset(("value", "display", "data", "content", "text", "old_value", "new_value"))
+_SECRET = re.compile(DROP_PATTERN, re.I)
+OVERWRITES = frozenset(op["name"] for op in OPS if op["path"][len("/portalapi/"):] in (
+    "Tag/TagUpdate", "RingfencePolicy/ConvertLegacyRingfencePolicy/{applicationId}", "ApprovalRequest/ApprovalRequestUpdateForTakeOwnership"))
 _REVEAL_NAMES = frozenset(op["name"] for op in OPS if op.get("review") and op["path"][len("/portalapi/"):] in _gw.REVEALS)
 MAX_CHARS = 24000
 
@@ -34,17 +43,30 @@ def _drop_urls(o):
     return o
 
 
+def _drop_pairs(o):
+    """{"key": "ProxyPassword", "value": "x"}: the value of a pair whose name is a secret is dropped, whatever the field names are."""
+    if isinstance(o, dict):
+        named = any(str(k).lower() in _PAIR_KEYS and isinstance(v, str) and _SECRET.search(re.sub(r"[\s-]+", "_", v.strip()).lower())
+                    for k, v in o.items())
+        return {k: _drop_pairs(v) for k, v in o.items()
+                if not (named and (str(k).lower() in _PAIR_VALUES or str(k).lower().endswith("value")))}
+    if isinstance(o, list):
+        return [_drop_pairs(v) for v in o]
+    return o
+
+
 def shape(op, kw, data):
-    """Reveal tools return their answer as it is (size capped); other changing and restricted tools also lose link fields."""
+    """Reveal tools return their answer as it is (size capped); the others lose secret pairs, and (unless plain reads) link fields."""
     if op["name"] in _REVEAL_NAMES:
         text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         if len(text) > MAX_CHARS:
-            return json.dumps({"truncated": True, "how_to_continue": _gw.PAGED_HINT, "partial": text[:MAX_CHARS]}, ensure_ascii=False)
+            return json.dumps({"truncated": True, "note": "Cut short: the answer is longer than the size limit and this tool has no paging.", "partial": text[:MAX_CHARS]}, ensure_ascii=False)
         return text
-    if op["cls"] == "read":
-        return None
     from .generated import render
-    return render(_drop_urls(data), frozenset(p["py"] for p in op["params"]))
+    data = _drop_pairs(data)
+    if op["cls"] != "read":
+        data = _drop_urls(data)
+    return render(data, frozenset(p["py"] for p in op["params"]))
 
 
 def _error(message):

@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from ._json import error_envelope
 from .config import API_URL_TEMPLATE, PORTAL_INSTANCES, PROBE_PATH
 
 logger = logging.getLogger("threatlocker_mcp.api")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO line carries the whole URL, query values included
 
 _TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
 _PROBE_TIMEOUT = httpx.Timeout(8.0)
@@ -251,7 +253,8 @@ class ThreatLockerClient:
             raise ValueError("path must start with /portalapi/")
         rel = path[len("/portalapi/"):]
         if op is not None:
-            empty_unknown = empty_unknown or bool(op.get("review", {}).get("create"))  # a create must answer with the new record
+            # a create must answer with the new record, and an empty 200 confirms no change
+            empty_unknown = empty_unknown or bool(op.get("review", {}).get("create")) or op["cls"] in ("write", "high_risk")
             if op.get("bool_body"):
                 json_body = bool((args or {}).get("value"))
         page = await self._send(
@@ -324,6 +327,9 @@ class ThreatLockerClient:
             assert resp is not None
             if resp.status_code >= 400 or (not idempotent and resp.status_code >= 300):
                 message = _error_message(resp, path)
+                for k, v in query.items():  # a vendor message may echo a key sent in the query
+                    if str(v) and re.search(r"key|token|secret|password", k, re.I):
+                        message = message.replace(str(v), "***")
                 if write:
                     message = _write_message(resp.status_code, message)
                 raise ThreatLockerError(resp.status_code, message, write=write)
