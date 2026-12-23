@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -24,11 +25,13 @@ from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 
 import httpx
+from urllib.parse import quote, quote_plus
 
 from ._json import error_envelope
 from .config import API_URL_TEMPLATE, PORTAL_INSTANCES, PROBE_PATH
 
 logger = logging.getLogger("threatlocker_mcp.api")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO line carries the whole URL, query values included
 
 _TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
 _PROBE_TIMEOUT = httpx.Timeout(8.0)
@@ -112,14 +115,32 @@ def classify_status(status_code: int) -> tuple[str, bool]:
 _STATE_CHANGING_GET_PREFIXES = ("RingfencePolicy/ConvertLegacyRingfencePolicy/",)
 
 
+_WRITE_UNKNOWN = (
+    "The change may have been carried out already. Check the current state before sending it again. "
+)
+_WRITE_RATE_LIMITED = "The change was not carried out. Wait a bit and send again. "
+
+
+def _write_message(status: int, message: str) -> str:
+    """Prefix a failed write's message by what is known about its outcome."""
+    if status == 429:
+        return _WRITE_RATE_LIMITED + message
+    if status == 0 or status >= 500 or 300 <= status < 400:
+        return _WRITE_UNKNOWN + message
+    return message  # other 4xx: the vendor's own reason, nothing was changed
+
+
 class ThreatLockerError(Exception):
-    def __init__(self, status_code: int, message: str):
+    def __init__(self, status_code: int, message: str, write: bool = False):
         self.status_code = status_code
         self.message = message
+        self.write = write
         super().__init__(f"ThreatLocker API error {status_code}: {message}")
 
     def to_envelope(self) -> str:
         code, retryable = classify_status(self.status_code)
+        if self.write and self.status_code != 429:
+            retryable = False  # a write with an unknown outcome must not be resent blindly
         return error_envelope(code, self.message, retryable)
 
 
@@ -143,6 +164,7 @@ class ThreatLockerCredentials:
 class Page:
     data: Any
     pagination: dict | None
+    status: int = 200
 
 
 class ThreatLockerClient:
@@ -217,19 +239,33 @@ class ThreatLockerClient:
         params: dict[str, Any] | None = None,
         json_body: Any = None,
         headers: dict[str, str] | None = None,
+        side_effect: bool | None = None,
+        empty_unknown: bool = False,
+        op: dict[str, Any] | None = None,
+        args: dict[str, Any] | None = None,
         **_unused: Any,
     ) -> Any:
         """Generic call for spec-generated tools; paths come from the spec ("/portalapi/...").
 
-        Only GET is retried on transient failures; every other method is sent once.
+        Only GET is retried on transient failures; every other method is sent once. side_effect says whether the
+        call changes data (it decides the wording of a failure); by default every method but GET does.
         """
         if not path.startswith("/portalapi/"):
             raise ValueError("path must start with /portalapi/")
         rel = path[len("/portalapi/"):]
+        if op is not None:
+            # a create must answer with the new record, and an empty 200 confirms no change
+            empty_unknown = empty_unknown or bool(op.get("review", {}).get("create")) or op["cls"] in ("write", "high_risk")
+            if op.get("bool_body"):
+                json_body = bool((args or {}).get("value"))
         page = await self._send(
             method, rel, params=params, body=json_body, headers=headers,
-            idempotent=method == "GET" and not rel.startswith(_STATE_CHANGING_GET_PREFIXES),
+            idempotent=method == "GET" and not side_effect and not rel.startswith(_STATE_CHANGING_GET_PREFIXES),
+            write=(op["cls"] in ("write", "high_risk")) if op is not None else side_effect,
         )
+        if empty_unknown and page.status != 204 and page.data is None:
+            # a create that answers with nothing: the new record's id is missing, so the outcome is not known
+            raise ThreatLockerError(0, _WRITE_UNKNOWN + "ThreatLocker returned an empty response.")
         return page.data
 
     async def _send(
@@ -240,7 +276,9 @@ class ThreatLockerClient:
         body: Any = None,
         headers: dict[str, str] | None = None,
         idempotent: bool = True,
+        write: bool | None = None,
     ) -> Page:
+        write = (not idempotent) if write is None else write  # a read sent as a POST is not retried but is no write
         instance = await self.resolve_instance()
         url = f"{API_URL_TEMPLATE.format(instance=instance)}/{path.strip('/')}"
         query = {k: _param_value(v) for k, v in (params or {}).items() if v is not None}
@@ -252,7 +290,10 @@ class ThreatLockerClient:
             resp: httpx.Response | None = None
             error: ThreatLockerError | None = None
             try:
-                resp = await self._client().request(method, url, params=query, json=body, headers=all_headers)
+                # Never follow a redirect: a write must go out exactly once, to the URL we chose.
+                resp = await self._client().request(
+                    method, url, params=query, json=body, headers=all_headers, follow_redirects=False
+                )
                 status = resp.status_code
             except httpx.TimeoutException:
                 status, error = 0, ThreatLockerError(0, f"Timed out calling ThreatLocker ({method} {path})")
@@ -281,11 +322,18 @@ class ThreatLockerClient:
                     await asyncio.sleep(delay)
                     continue
             if error is not None:
+                if write:
+                    error = ThreatLockerError(0, _write_message(0, error.message), write=True)
                 raise error
             assert resp is not None
-            if resp.status_code >= 400:
-                raise ThreatLockerError(resp.status_code, _error_message(resp, path))
-            return Page(_parse_body(resp), _pagination(resp))
+            if resp.status_code >= 400 or (not idempotent and resp.status_code >= 300):
+                secrets = [str(v) for k, v in query.items()  # a vendor message may echo a key sent in the query
+                           if len(str(v)) >= 8 and re.search(r"install_?key|auth_?key|api_?key|token|secret|password", k, re.I)]
+                message = _error_message(resp, path, secrets)
+                if write:
+                    message = _write_message(resp.status_code, message)
+                raise ThreatLockerError(resp.status_code, message, write=write)
+            return Page(_parse_body(resp), _pagination(resp), resp.status_code)
 
 
 def _param_value(value: Any) -> Any:
@@ -325,20 +373,28 @@ def _parse_body(resp: httpx.Response) -> Any:
         return {"raw_response": resp.text[:2000]}
 
 
-def _error_message(resp: httpx.Response, path: str) -> str:
+def _redact(text: str, secrets: list[str]) -> str:
+    for secret in secrets:
+        for form in {secret, quote(secret, safe=""), quote_plus(secret)}:
+            text = re.sub(re.escape(form), "***", text, flags=re.I)
+    return text
+
+
+def _error_message(resp: httpx.Response, path: str, secrets: list[str] | None = None) -> str:
+    secrets = secrets or []
     fallback = f"ThreatLocker returned HTTP {resp.status_code} for {path}"
     try:
         payload = resp.json()
     except ValueError:
-        text = resp.text.strip()
-        return f"{fallback}: {text[:300]}" if text else fallback
+        text = _redact(resp.text.strip()[:600], secrets)[:300]
+        return f"{fallback}: {text}" if text else fallback
     if isinstance(payload, str) and payload:
-        return f"{fallback}: {payload[:300]}"
+        return f"{fallback}: {_redact(payload[:600], secrets)[:300]}"
     if isinstance(payload, dict):
         for key in ("message", "Message", "title", "error", "detail"):
             value = payload.get(key)
             if isinstance(value, str) and value:
                 errors = payload.get("errors")
-                extra = f" ({json.dumps(errors)[:300]})" if isinstance(errors, dict) and errors else ""
-                return f"{fallback}: {value[:300]}{extra}"
+                extra = f" ({_redact(json.dumps(errors, ensure_ascii=False)[:600], secrets)[:300]})" if isinstance(errors, dict) and errors else ""
+                return f"{fallback}: {_redact(value[:600], secrets)[:300]}{extra}"
     return fallback
