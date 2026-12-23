@@ -238,6 +238,8 @@ class ThreatLockerClient:
         headers: dict[str, str] | None = None,
         side_effect: bool | None = None,
         empty_unknown: bool = False,
+        op: dict[str, Any] | None = None,
+        args: dict[str, Any] | None = None,
         **_unused: Any,
     ) -> Any:
         """Generic call for spec-generated tools; paths come from the spec ("/portalapi/...").
@@ -248,10 +250,14 @@ class ThreatLockerClient:
         if not path.startswith("/portalapi/"):
             raise ValueError("path must start with /portalapi/")
         rel = path[len("/portalapi/"):]
+        if op is not None:
+            empty_unknown = empty_unknown or bool(op.get("review", {}).get("create"))  # a create must answer with the new record
+            if op.get("bool_body"):
+                json_body = bool((args or {}).get("value"))
         page = await self._send(
             method, rel, params=params, body=json_body, headers=headers,
             idempotent=method == "GET" and not side_effect and not rel.startswith(_STATE_CHANGING_GET_PREFIXES),
-            write=side_effect,
+            write=(op["cls"] in ("write", "high_risk")) if op is not None else side_effect,
         )
         if empty_unknown and page.status != 204 and page.data is None:
             # a create that answers with nothing: the new record's id is missing, so the outcome is not known

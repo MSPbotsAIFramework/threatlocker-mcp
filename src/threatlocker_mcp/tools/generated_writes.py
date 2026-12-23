@@ -1,13 +1,11 @@
-"""Review of the generated tools that change data or read restricted data (not registered yet, see generated.SERVED).
+"""Review of the generated tools that change data or read restricted data.
 
 One entry per operation, keyed by the path after /portalapi/. The vendor spec marks no field as required, so
 `req_params` / `req_body` are the minimum without which the call cannot mean anything; they are checked here
 before anything is sent. `desc` says what changes and whether it can be undone.
 
-status: ready     prepared, still unregistered
-        secret    the response carries a key, link or credential in clear text: needs a decision first
-        unknown   the content that comes back is not known
-        blocked   cannot be called correctly as generated
+status: ready     registered (off unless the caller asks for it)
+        gone      superseded by a newer operation of the vendor
         duplicate a hand-written tool already covers it
 """
 import re
@@ -121,12 +119,6 @@ REVIEW = {
         "Set the agent update channel of the listed computers (0 manual, 1 pre-release, 2 regular, 3 expedited, 4 slow and steady). "
         "Reversible by setting the channel again; agents that already updated stay updated.",
         ["computerDetailDtos", "updateChannel"]),
-    "Computer/ComputerUpdateShouldRestartByOrganization": _no(
-        "blocked", "Restarts the agent on every computer of an organization; the body is a bare boolean the spec does not explain, "
-                   "and the generated tool cannot send one."),
-    "Computer/ComputerRemoveDuplicate": _no(
-        "blocked", "Deletes duplicate computer records, which cannot be restored; the body is a bare boolean the spec does not "
-                   "explain, and the generated tool cannot send one."),
     # ---- maintenance schedule
     "MaintenanceMode/MaintenanceModeInsert": _w(
         "Add a maintenance window (lowered protection) for a computer, group or the whole organization between startDateTime and "
@@ -137,9 +129,6 @@ REVIEW = {
     "MaintenanceMode/MaintenanceModeUpdateEndDateTimeForSpecificDate": _w(
         "Change the end of a computer's maintenance mode to maintenanceEndDate. A later date lowers protection for longer; "
         "set the old date to restore.", ["computerId", "maintenanceModeId", "maintenanceEndDate"]),
-    # ---- organization key
-    "Organization/OrganizationUpdateAuthKeyById": _no(
-        "secret", "Generates a new organization auth key and returns it in clear text; the old key stops working and cannot be restored."),
     # ---- ringfence
     "RingfencePolicy/ConvertLegacyRingfencePolicy/{applicationId}": _w(
         "Convert the legacy ringfence policy of an application to the current format (a GET that changes data; sent once). "
@@ -187,21 +176,47 @@ REVIEW = {
     "SystemAudit/SystemAuditGetByParameters": _w(
         "Read system audit records (who did what in the portal, with emails and IP addresses)."),
     "UploadRequest/UploadRequestGet": _w("Read an upload request (a POST that changes nothing)."),
-    # ---- not prepared
-    "ActionLog/ActionLogGetAllForFileHistory": _no("blocked", "No longer in the vendor spec; the V2 read is already generated."),
-    "ActionLog/ActionLogGetById": _no("blocked", "No longer in the vendor spec; the V2 read is already generated."),
-    "ActionLog/ActionLogGetFileDownloadDetailsById": _no("secret", "Returns a download link for the file."),
-    "ApprovalRequest/ApprovalRequestGetFileDownloadDetailsById": _no("secret", "Returns a download link for the file."),
-    "ActionLog/ActionLogGetTestingEnvironmentDetailsById": _no("unknown", "VDI test-environment details: content not documented."),
-    "VDIHyperV/VDIHyperVGetTestingEnvironmentDetails": _no("unknown", "VDI test-environment details: content not documented."),
-    "ComputerGroup/ComputerGroupGetForDownload": _no("secret", "Takes an install key as input and returns installers: the key would be confirmed or leaked."),
-    "Report/ReportGetDynamicData": _no("unknown", "Runs any report by id; what comes back is not known."),
+    # ---- returns a secret in clear text (served as restricted reads / high risk, see REVEALS)
+    "ActionLog/ActionLogGetFileDownloadDetailsById": _w(
+        "Read the download details of a file seen in the audit log, including its download link."),
+    "ApprovalRequest/ApprovalRequestGetFileDownloadDetailsById": _w(
+        "Read the download details of the file of an approval request, including its download link.",
+        req_params=["approval_request_id"]),
+    "ComputerGroup/ComputerGroupGetForDownload": _w(
+        "List the installers of a computer group, with their download links. The install key is the group's own key and is sent as a query value.",
+        req_params=["install_key"]),
+    "Organization/OrganizationUpdateAuthKeyById": _w(
+        "Generate a new organization auth key and return it. The old key stops working at once and cannot be restored; every agent "
+        "or integration using it must be updated.", create=True),
+    # ---- content not documented: served with the usual scrubbing
+    "ActionLog/ActionLogGetTestingEnvironmentDetailsById": _w(
+        "Read the VDI test-environment details of a file (the response layout is not documented by the vendor).", ["approvalRequestId"]),
+    "VDIHyperV/VDIHyperVGetTestingEnvironmentDetails": _w(
+        "Read the VDI test-environment details of a file (the response layout is not documented by the vendor).", ["approvalRequestId"]),
+    "Report/ReportGetDynamicData": _w(
+        "Run a report by id and return its data (a POST that changes nothing). What comes back depends on the report and is not "
+        "documented by the vendor.", ["reportId"]),
+    # ---- bare boolean bodies: the tool takes `value` and sends it as the whole body
+    "Computer/ComputerUpdateShouldRestartByOrganization": _w(
+        "Restart the ThreatLocker agent on every computer of the organization when value is true. The restart cannot be cancelled. "
+        "Send value=false for no change."),
+    "Computer/ComputerRemoveDuplicate": _w(
+        "Delete duplicate computer records of the organization when value is true. Deleted records cannot be restored (the agents "
+        "register again by themselves)."),
+    # ---- not served
+    "ActionLog/ActionLogGetAllForFileHistory": _no("gone", "Superseded: the V2 read is already generated."),
+    "ActionLog/ActionLogGetById": _no("gone", "Superseded: the V2 read is already generated."),
     "Organization/OrganizationGetAuthKeyById": _no("duplicate", "threatlocker_organizations_get_auth_key"),
     "ApprovalRequest/ApprovalRequestGetByParameters": _no("duplicate", "threatlocker_approvals_list"),
     "ApprovalRequest/ApprovalRequestUpdateForReject": _no("duplicate", "threatlocker_approvals_reject / _ignore"),
     "ApprovalRequest/ApprovalRequestAuthorizeForPermitById": _no("duplicate", "threatlocker_approvals_approve"),
     "RingfencePolicy/OptIn": _no("duplicate", "threatlocker_ringfence_opt_in"),
 }
+
+REVEALS = frozenset((
+    "ActionLog/ActionLogGetFileDownloadDetailsById", "ApprovalRequest/ApprovalRequestGetFileDownloadDetailsById",
+    "ComputerGroup/ComputerGroupGetForDownload", "Organization/OrganizationUpdateAuthKeyById"))
+BOOL_BODY = frozenset(("Computer/ComputerUpdateShouldRestartByOrganization", "Computer/ComputerRemoveDuplicate"))
 
 _CAMEL = re.compile(r"(?<!^)(?=[A-Z])")
 
@@ -218,9 +233,32 @@ def apply(ops) -> None:
         op["review"] = rev
         if rev["status"] != "ready":
             continue
-        op["summary"] = rev["desc"]
+        op["summary"] = ("Returns a password / secret in plain text. " if key in REVEALS else "") + rev["desc"]
+        op["g"] = True  # the client sees the op (create, bare-boolean body) and the guard checks the review
+        if key in BOOL_BODY:
+            op["bool_body"] = True
+            op["params"] = [*op["params"], {"py": "value", "wire": "value", "loc": "body", "req": True, "type": "boolean", "item": None,
+                                              "enum": None, "csv": False, "desc": "The whole request body (true or false)", "local": True}]
+            op["body"] = None
         for p in op["params"]:
             if p["py"] in rev["req_params"]:
                 p["req"] = True
         if rev["req_body"] or rev["check"]:
             op["body"] = {**op["body"], "req": True}
+
+
+def _body_problem(review, body):
+    """What is wrong with the request body for a reviewed operation, or None."""
+    need = review["req_body"]
+    if need:
+        if not isinstance(body, dict):
+            return "body must be a JSON object with: " + ", ".join(need)
+        absent = [k for k in need if body.get(k) in (None, "", [])]
+        if absent:
+            return "body needs: " + ", ".join(absent)
+    check = review["check"]
+    if check and body is not None:
+        return check(body)
+    if check and body is None:
+        return "body is required"
+    return None

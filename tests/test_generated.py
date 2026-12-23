@@ -1,6 +1,6 @@
 """Offline tests for spec-generated tools: one parametrized case per operation (in-process mock transport, no respx dependency).
 
-Checks method, URL path, query params, request body, grant/confirm gating, _meta/annotations by class,
+Checks method, URL path, query params, request body, grant gating, _meta/annotations by class,
 response trimming and the error envelope. No network, no credentials.
 """
 import json
@@ -97,7 +97,7 @@ def _no_sleep(monkeypatch):
 FACTORY = (lambda: ThreatLockerClient(ThreatLockerCredentials('k', None, 'g')))
 EXTRA = []  # auth/token calls a vendor client makes before each request
 EXPECT = (lambda p: p)
-BY = {o["name"]: o for o in OPS if o["status"] == "ready" and "review" not in o}  # reviewed tools: test_generated_writes.py
+BY = {o["name"]: o for o in OPS if o["status"] == "ready" and "review" not in o}  # plain reads; the rest: test_generated_writes.py
 
 
 def _val(p):
@@ -125,8 +125,7 @@ def _args(op):
 
 _GRANT = {"fn": lambda n: True}
 _APP = FastMCP("t")
-# every class, also those the server does not register yet (G.SERVED)
-G.register(_APP, FACTORY, check_grant=lambda n: _GRANT["fn"](n), served=("read", "restricted_read", "write", "high_risk"))
+G.register(_APP, FACTORY, check_grant=lambda n: _GRANT["fn"](n))
 
 
 def _app(grant=lambda n: True):
@@ -244,10 +243,7 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        if op["cls"] in ("write", "high_risk"):
-            assert data["error"]["retryable"] is (status == 429)
-        else:
-            assert data["error"]["retryable"] is (status != 404 and op["method"] == "GET")
+        assert data["error"]["retryable"] is (status == 429 or status >= 500)  # a read is safe to repeat
 
 
 @pytest.mark.asyncio

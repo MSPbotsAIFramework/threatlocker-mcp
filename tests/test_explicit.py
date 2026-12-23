@@ -5,13 +5,16 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
+from test_generated_writes import args_for
 from threatlocker_mcp.__main__ import build_http_app
 from threatlocker_mcp.server import create_mcp_server
 from threatlocker_mcp.tools import explicit
+from threatlocker_mcp.tools import generated as G
 from threatlocker_mcp.tools.generated_ops import OPS
 
 SECRET = "threatlocker_organizations_get_auth_key"
-GATED = {op["name"] for op in OPS if op["cls"] == "read"} | {SECRET}
+SERVED_OPS = [op for op in OPS if op["cls"] in G.SERVED and op["name"] not in G.EXCLUDED]
+GATED = {op["name"] for op in SERVED_OPS} | {SECRET}
 CREDS = {
     "X-ThreatLocker-Api-Key": "k",
     "X-ThreatLocker-Instance": "g",
@@ -20,15 +23,16 @@ CREDS = {
 OPEN = {explicit.HEADER: "1"}
 
 
-@pytest.fixture
-def rpc(monkeypatch):
+@pytest.fixture(scope="module")
+def rpc():
     sent = []
 
     async def send(client, request, **kw):
         sent.append(request)
-        return httpx.Response(200, json={"key": "the-key"}, request=request)
+        return httpx.Response(200, json={"id": "x", "key": "the-key"}, request=request)
 
-    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    mp = pytest.MonkeyPatch()
+    mp.setattr(httpx.AsyncClient, "send", send)
     with TestClient(build_http_app(create_mcp_server(check_grant=explicit.opened))) as client:
 
         def call(method, params=None, headers=None):
@@ -43,10 +47,21 @@ def rpc(monkeypatch):
 
         call.sent = sent
         yield call
+    mp.undo()
+
+
+@pytest.fixture(autouse=True)
+def _clear(rpc):
+    rpc.sent.clear()
 
 
 def tools(result):
     return {t["name"]: t for t in result["tools"]}
+
+
+def test_all_four_classes_are_gated():
+    assert {op["cls"] for op in SERVED_OPS} == {"read", "restricted_read", "write", "high_risk"}
+    assert len(GATED) == 84
 
 
 def test_listed_only_with_the_header(rpc):
@@ -61,18 +76,45 @@ def test_listed_only_with_the_header(rpc):
     assert set(tools(rpc("tools/list"))) == set(before)  # nothing leaks into the next request
 
 
-PLAIN = next(
-    op["name"] for op in OPS if op["cls"] == "read" and not op["body"] and not any(p["req"] for p in op["params"])
-)
+def test_every_class_is_listed_with_the_header_and_hidden_without(rpc):
+    with_header = tools(rpc("tools/list", headers=OPEN))
+    without = tools(rpc("tools/list"))
+    for cls in ("read", "restricted_read", "write", "high_risk"):
+        names = {op["name"] for op in SERVED_OPS if op["cls"] == cls}
+        assert names and names <= set(with_header) and not names & set(without), cls
+    for op in SERVED_OPS:
+        assert "confirm" not in with_header[op["name"]]["inputSchema"]["properties"]
 
 
-@pytest.mark.parametrize("name", [SECRET, PLAIN])
-def test_run_only_with_the_header(rpc, name):
-    refused = rpc("tools/call", {"name": name, "arguments": {}})
+@pytest.mark.parametrize("op", SERVED_OPS, ids=lambda o: o["name"].split("portalapi_", 1)[-1])
+def test_every_generated_tool_runs_only_with_the_header(rpc, op):
+    args = args_for(op)
+    refused = rpc("tools/call", {"name": op["name"], "arguments": args})
+    assert refused["isError"] and "Unknown tool" in refused["content"][0]["text"]
+    # a header that is not exactly "1" opens nothing
+    refused = rpc("tools/call", {"name": op["name"], "arguments": args}, {explicit.HEADER: "true"})
     assert refused["isError"] and "Unknown tool" in refused["content"][0]["text"]
     assert not rpc.sent
-    rpc("tools/call", {"name": name, "arguments": {}}, OPEN)
+    out = rpc("tools/call", {"name": op["name"], "arguments": args}, OPEN)
+    assert not out.get("isError"), out
     assert len(rpc.sent) == 1
+
+
+def test_the_hand_written_secret_tool_runs_only_with_the_header(rpc):
+    refused = rpc("tools/call", {"name": SECRET, "arguments": {}})
+    assert refused["isError"] and "Unknown tool" in refused["content"][0]["text"]
+    assert not rpc.sent
+    rpc("tools/call", {"name": SECRET, "arguments": {}}, OPEN)
+    assert len(rpc.sent) == 1
+
+
+@pytest.mark.parametrize("cls", ["write", "high_risk", "restricted_read"])
+def test_a_refused_call_is_the_same_as_for_a_tool_that_does_not_exist(rpc, cls):
+    name = next(op["name"] for op in SERVED_OPS if op["cls"] == cls)
+    gone = rpc("tools/call", {"name": name + "_nope", "arguments": {}})
+    refused = rpc("tools/call", {"name": name, "arguments": {}})
+    assert refused["isError"] and gone["isError"]
+    assert refused["content"][0]["text"].replace(name, "X") == gone["content"][0]["text"].replace(name + "_nope", "X")
 
 
 def test_a_tool_in_use_runs_without_the_header(rpc):
@@ -82,10 +124,3 @@ def test_a_tool_in_use_runs_without_the_header(rpc):
 
 def test_nothing_is_open_outside_a_request():
     assert explicit.opened() is False
-
-
-@pytest.mark.parametrize("cls", ["write", "high_risk", "restricted_read"])
-def test_the_header_does_not_open_writes_or_secrets(rpc, cls):
-    for name in [op["name"] for op in OPS if op["cls"] == cls]:
-        assert rpc("tools/call", {"name": name, "arguments": {}}, OPEN)["isError"]
-    assert not rpc.sent

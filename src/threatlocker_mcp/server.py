@@ -175,6 +175,8 @@ def create_mcp_server(settings: Settings | None = None, check_grant=None) -> Fas
 
     # Returns a secret in clear text: off until an administrator turns it on, like the generated tools.
     explicit.install(mcp, ["threatlocker_organizations_get_auth_key"])
-    generated.register(mcp, client_factory, check_grant=check_grant)
+    from .tools import generated_notes
+
+    generated.register(mcp, client_factory, check_grant=check_grant, guard=generated_notes.guard, shape=generated_notes.shape)
 
     return mcp
