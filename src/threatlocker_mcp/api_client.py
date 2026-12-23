@@ -25,6 +25,7 @@ from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 
 import httpx
+from urllib.parse import quote, quote_plus
 
 from ._json import error_envelope
 from .config import API_URL_TEMPLATE, PORTAL_INSTANCES, PROBE_PATH
@@ -326,10 +327,9 @@ class ThreatLockerClient:
                 raise error
             assert resp is not None
             if resp.status_code >= 400 or (not idempotent and resp.status_code >= 300):
-                message = _error_message(resp, path)
-                for k, v in query.items():  # a vendor message may echo a key sent in the query
-                    if str(v) and re.search(r"key|token|secret|password", k, re.I):
-                        message = message.replace(str(v), "***")
+                secrets = [str(v) for k, v in query.items()  # a vendor message may echo a key sent in the query
+                           if len(str(v)) >= 8 and re.search(r"install_?key|auth_?key|api_?key|token|secret|password", k, re.I)]
+                message = _error_message(resp, path, secrets)
                 if write:
                     message = _write_message(resp.status_code, message)
                 raise ThreatLockerError(resp.status_code, message, write=write)
@@ -373,20 +373,28 @@ def _parse_body(resp: httpx.Response) -> Any:
         return {"raw_response": resp.text[:2000]}
 
 
-def _error_message(resp: httpx.Response, path: str) -> str:
+def _redact(text: str, secrets: list[str]) -> str:
+    for secret in secrets:
+        for form in {secret, quote(secret, safe=""), quote_plus(secret)}:
+            text = re.sub(re.escape(form), "***", text, flags=re.I)
+    return text
+
+
+def _error_message(resp: httpx.Response, path: str, secrets: list[str] | None = None) -> str:
+    secrets = secrets or []
     fallback = f"ThreatLocker returned HTTP {resp.status_code} for {path}"
     try:
         payload = resp.json()
     except ValueError:
-        text = resp.text.strip()
+        text = _redact(resp.text.strip(), secrets)
         return f"{fallback}: {text[:300]}" if text else fallback
     if isinstance(payload, str) and payload:
-        return f"{fallback}: {payload[:300]}"
+        return f"{fallback}: {_redact(payload, secrets)[:300]}"
     if isinstance(payload, dict):
         for key in ("message", "Message", "title", "error", "detail"):
             value = payload.get(key)
             if isinstance(value, str) and value:
                 errors = payload.get("errors")
-                extra = f" ({json.dumps(errors)[:300]})" if isinstance(errors, dict) and errors else ""
-                return f"{fallback}: {value[:300]}{extra}"
+                extra = f" ({_redact(json.dumps(errors), secrets)[:300]})" if isinstance(errors, dict) and errors else ""
+                return f"{fallback}: {_redact(value, secrets)[:300]}{extra}"
     return fallback

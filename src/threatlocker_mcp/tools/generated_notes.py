@@ -16,18 +16,19 @@ EXCLUDED |= {op["name"]: "not reviewed" for op in OPS if op["status"] == "unrevi
 # Response keys that hold a password, token, secret, key, link or one-time code are never returned. slim() matches this
 # against the lower-cased key, so it lists the names instead of looking for CamelCase words.
 _KEY_OWNERS = ("auth|install|api|private|access|license|licence|session|enrollment|encryption|recovery|bitlocker|secure|signing|ssh|"
-               "computer|organization|organisation|group|proxy|agent|registration|client|master|shared|secret|service|user|admin")
+               "hmac|cert|crypto|psk|wifi|vpn|computer|organization|organisation|group|proxy|agent|registration|client|master|shared|secret|service|user|admin")
 DROP_PATTERN = (
     r"password|passwd|passphrase|pwd|token|secret|credential|bearer|"
     r"(?:proxy|admin|user|ftp|smtp|db|sql|bind|login)_?(?:pass|auth)$|^pass$|^passcode$|"
     r"(?:download|login|signin|sso|invite|reset|magic)_?(?:url|uri|link)|"
+    r"^pin$|salt$|^auth$|^authorization$|(?:unlock|uninstall|install|mfa|onetime|one_time)_?code$|key_?(?:string|data|material)$|"
     r"(?:^|_)(?:key|keys|otp)(?:_|$)|otp$|(?:" + _KEY_OWNERS + r")_?keys?$"
 )
 
 _URLISH = re.compile(r"(?:^|[_\-\s])(?:url|uri|link|links)(?:$|[_\-\s])|(?-i:^(?:[Uu]rl|[Uu]ri|[Ll]inks?)(?=[A-Z0-9_\-]|$)|[a-z0-9](?:Url|Uri|Links?)$)", re.I)
 _PAIR_KEYS = frozenset(("key", "name", "label", "fieldname", "field_name", "setting", "settingname", "setting_name", "property",
-                        "propertyname", "property_name", "attribute", "variable", "variablename", "parameter", "param", "paramname"))
-_PAIR_VALUES = frozenset(("value", "display", "data", "content", "text", "old_value", "new_value"))
+                        "propertyname", "property_name", "attribute", "variable", "variablename", "parameter", "param", "paramname", "title", "field", "auditfield", "k", "parametername", "parameter_name"))
+_PAIR_VALUES = frozenset(("value", "display", "data", "content", "text", "old_value", "new_value", "val", "v", "values", "valuestring"))
 _SECRET = re.compile(DROP_PATTERN, re.I)
 OVERWRITES = frozenset(op["name"] for op in OPS if op["path"][len("/portalapi/"):] in (
     "Tag/TagUpdate", "RingfencePolicy/ConvertLegacyRingfencePolicy/{applicationId}", "ApprovalRequest/ApprovalRequestUpdateForTakeOwnership"))
@@ -46,7 +47,7 @@ def _drop_urls(o):
 def _drop_pairs(o):
     """{"key": "ProxyPassword", "value": "x"}: the value of a pair whose name is a secret is dropped, whatever the field names are."""
     if isinstance(o, dict):
-        named = any(str(k).lower() in _PAIR_KEYS and isinstance(v, str) and _SECRET.search(re.sub(r"[\s-]+", "_", v.strip()).lower())
+        named = any((str(k).lower() in _PAIR_KEYS or str(k).lower().endswith("name")) and isinstance(v, str) and _SECRET.search(re.sub(r"[\s-]+", "_", v.strip()).lower())
                     for k, v in o.items())
         return {k: _drop_pairs(v) for k, v in o.items()
                 if not (named and (str(k).lower() in _PAIR_VALUES or str(k).lower().endswith("value")))}

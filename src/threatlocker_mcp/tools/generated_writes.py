@@ -190,8 +190,8 @@ REVIEW = {
         "or integration using it must be updated.", create=True),
     "Computer/ComputerGetDownload": _w(
         "Get the agent installer download for a computer group (a POST that changes nothing): the installer details, which "
-        "carry the download link and the install key. Body: platform, apiKey, brand, groupName, fileType, isUpdate.",
-        ["platform", "groupName", "fileType"]),
+        "carry the download link and the install key. Body: platform (X86, X64 or empty), apiKey, brand, groupName, fileType, isUpdate.",
+        ["groupName", "fileType"]),
     "Computer/ComputerSignedScriptDownload": _w(
         "Download the signed login script text; it embeds the organization's install key. The text is cut at 2000 characters."),
     "Computer/ComputerUnSignedScriptDownload": _w(
